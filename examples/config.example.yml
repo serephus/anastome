@@ -1,0 +1,62 @@
+# .github/anastome.yml
+#
+# Lives on the base branch. Unknown keys are rejected, so a typo cannot silently
+# widen the queue. Re-read on every base push and every 5 minutes.
+#
+# This is anastome's own configuration, with comments added.
+
+version: 1
+base: main
+
+enqueue:
+  # PRs by these authors enter the queue without @anastome enqueue.
+  # Matched against pull_request.user.login, never a commit author.
+  auto_authors:
+    - serephus
+    - dependabot[bot]
+  # Adding any of these moves the PR to `excluded`; removing re-evaluates it.
+  exclude_labels:
+    - no-anastome
+    - wip
+
+# The queue is fixed to semi-linear: rewrite the PR head onto the base tip,
+# test it, then merge it with a merge commit.
+
+# Committer identity for rebased commits. The original authors are preserved.
+committer:
+  name: anastome
+  email: anastome@users.noreply.github.com
+
+ci:
+  # Workflows the bot dispatches on the rebased head. The user is responsible
+  # for adding `on: workflow_dispatch` to each of them.
+  workflows:
+    - dev.yml
+  # Contexts that must succeed on the tested head SHA. They must be reported on
+  # the head, so they must come from a dispatched workflow (a pull_request
+  # workflow reports on refs/pull/N/merge instead).
+  #
+  # These are the job names in dev.yml: two from the build matrix, one from
+  # nix-build.
+  required_checks:
+    - ubuntu-latest-x86_64-unknown-linux-gnu-stable
+    - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
+    - Nix Build
+  # Must exceed the workflow's own timeout-minutes.
+  timeout: 1h
+
+limits:
+  # Infrastructure failures per PR; a push resets this. Check failures never
+  # auto-retry; use @anastome enqueue to retry.
+  max_attempts: 3
+  # Circuit breaker: above this, new PRs are not enqueued; existing ones drain.
+  max_queue: 20
+
+commands:
+  prefix: "@anastome"
+  # Cooldown between user-triggered `run` dispatches per PR.
+  run_cooldown: 10m
+  # GitHub repository roles allowed to run each command.
+  enqueue_roles: [admin, maintain, write]
+  # The PR author is always allowed to `run`, in addition to these roles.
+  run_roles: [admin, maintain, write]

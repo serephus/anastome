@@ -1,0 +1,28 @@
+version: 1
+base: main
+
+enqueue:
+  auto_authors: [serephus, "dependabot[bot]"]
+  exclude_labels: [no-anastome, wip]
+
+committer:
+  name: anastome
+  email: anastome@users.noreply.github.com
+
+ci:
+  workflows: [dev.yml]
+  required_checks:
+    - ubuntu-latest-x86_64-unknown-linux-gnu-stable
+    - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
+    - Nix Build
+  timeout: 1h
+
+limits:
+  max_attempts: 3
+  max_queue: 20
+
+commands:
+  prefix: "@anastome"
+  run_cooldown: 10m
+  enqueue_roles: [admin, maintain, write]
+  run_roles: [admin, maintain, write]

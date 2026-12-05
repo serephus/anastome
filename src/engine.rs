@@ -1,0 +1,1636 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use tokio::sync::{Mutex, RwLock};
+use tracing::{debug, info, warn};
+
+use crate::commands::{self, Command, Parsed};
+use crate::config::{CONFIG_PATH, RepoConfig, Role};
+use crate::git::{Git, RebaseOutcome};
+use crate::github::{
+    CheckRun, CheckRunSpec, CheckRunUpdate, Github, MergeOutcome, PullRequest, decode_content,
+};
+use crate::policy::PrSnapshot;
+use crate::storage::{PrRecord, RepoRecord, State, Storage, WatchRecord};
+
+pub const TICK: Duration = Duration::from_secs(45);
+
+/// The required check run the App publishes on the tested head.
+pub const CHECK_NAME: &str = "anastome";
+
+#[derive(Debug, Clone)]
+pub struct RepoSpec {
+    pub repo_id: u64,
+    pub owner: String,
+    pub name: String,
+    pub installation_id: u64,
+    pub default_branch: String,
+}
+
+impl RepoSpec {
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.name)
+    }
+}
+
+pub struct AppState {
+    pub storage: Arc<Storage>,
+    pub git: Arc<Git>,
+    pub github: Arc<Github>,
+    pub webhook_secret: Arc<Vec<u8>>,
+    pub bot_login: String,
+    pub repos: RwLock<Vec<RepoSpec>>,
+    pub configs: RwLock<HashMap<u64, RepoConfig>>,
+    pub lock: Mutex<()>,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+async fn bootstrap_spec(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
+    let content = state
+        .github
+        .file(
+            spec.installation_id,
+            &spec.owner,
+            &spec.name,
+            CONFIG_PATH,
+            &spec.default_branch,
+        )
+        .await
+        .with_context(|| format!("fetch {CONFIG_PATH} from {}", spec.full_name()))?;
+    let yaml = decode_content(&content)?;
+    let config = RepoConfig::parse(&yaml)
+        .with_context(|| format!("parse {CONFIG_PATH} of {}", spec.full_name()))?;
+
+    state
+        .storage
+        .put_repo(
+            spec.repo_id,
+            &RepoRecord {
+                installation_id: spec.installation_id,
+                owner: spec.owner.clone(),
+                name: spec.name.clone(),
+                default_branch: spec.default_branch.clone(),
+                activated_at: now(),
+                config_sha: Some(content.sha.clone()),
+                config_yaml: Some(yaml),
+                updated_at: now(),
+            },
+        )
+        .context("persist repo")?;
+    state.configs.write().await.insert(spec.repo_id, config);
+    info!(repo = %spec.full_name(), "repository bootstrapped");
+    Ok(())
+}
+
+/// Resolve any configured repository that is not in the current spec list.
+/// A deleted and recreated repository, or a changed installation, is adopted
+/// from the webhook; this covers a repository that was absent at startup.
+/// Discover repositories from the App installations. Installing the App is the
+/// grant; a valid `.github/anastome.yml` is the per-repo opt-in.
+pub async fn discover_repos(state: &Arc<AppState>) {
+    let installations = match state.github.installations().await {
+        Ok(installations) => installations,
+        Err(err) => {
+            warn!(error = %err, "cannot list App installations");
+            return;
+        }
+    };
+
+    let mut installed = Vec::new();
+    let mut complete = true;
+    for installation in installations {
+        match state
+            .github
+            .installation_repositories(installation.id)
+            .await
+        {
+            Ok(repos) => {
+                for repo in repos {
+                    let Some((owner, name)) = repo.full_name.split_once('/') else {
+                        continue;
+                    };
+                    installed.push(RepoSpec {
+                        repo_id: repo.id,
+                        owner: owner.to_owned(),
+                        name: name.to_owned(),
+                        installation_id: installation.id,
+                        default_branch: repo.default_branch,
+                    });
+                }
+            }
+            Err(err) => {
+                complete = false;
+                warn!(
+                    installation = installation.id,
+                    error = %err,
+                    "cannot list installation repositories"
+                );
+            }
+        }
+    }
+
+    for spec in &installed {
+        let known = {
+            let repos = state.repos.read().await;
+            repos.iter().any(|repo| repo.repo_id == spec.repo_id)
+        };
+        if known {
+            continue;
+        }
+        match bootstrap_spec(state, spec).await {
+            Ok(()) => {
+                let mut repos = state.repos.write().await;
+                if !repos.iter().any(|repo| repo.repo_id == spec.repo_id) {
+                    repos.push(spec.clone());
+                }
+                info!(repo = %spec.full_name(), "repository discovered");
+            }
+            Err(err) => {
+                debug!(
+                    repo = %spec.full_name(),
+                    error = %err,
+                    "no usable config; not managing"
+                );
+            }
+        }
+    }
+
+    if complete {
+        let ids: HashSet<u64> = installed.iter().map(|spec| spec.repo_id).collect();
+        let mut repos = state.repos.write().await;
+        let before = repos.len();
+        repos.retain(|spec| ids.contains(&spec.repo_id));
+        if repos.len() != before {
+            info!("removed repositories that are no longer installed");
+        }
+    }
+}
+
+/// Adopt the repository identity from a webhook. This makes a recreated repo
+/// or a reinstalled App work without restarting the process. Storage is keyed
+/// by repo id, so a recreation starts a fresh record; the old one is orphaned.
+pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
+    let Some(full_name) = payload
+        .pointer("/repository/full_name")
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let Some(repo_id) = payload.pointer("/repository/id").and_then(Value::as_u64) else {
+        return;
+    };
+    let installation_id = payload.pointer("/installation/id").and_then(Value::as_u64);
+    let default_branch = payload
+        .pointer("/repository/default_branch")
+        .and_then(Value::as_str);
+    let owner = payload
+        .pointer("/repository/owner/login")
+        .and_then(Value::as_str);
+    let name = payload.pointer("/repository/name").and_then(Value::as_str);
+
+    let existing = {
+        let repos = state.repos.read().await;
+        repos
+            .iter()
+            .find(|spec| spec.full_name().eq_ignore_ascii_case(full_name))
+            .cloned()
+    };
+
+    if let Some(mut spec) = existing {
+        let installation_id = installation_id.unwrap_or(spec.installation_id);
+        let default_branch = default_branch.unwrap_or(&spec.default_branch).to_owned();
+        if spec.repo_id == repo_id
+            && spec.installation_id == installation_id
+            && spec.default_branch == default_branch
+        {
+            return;
+        }
+        warn!(
+            repo = %full_name,
+            old_repo = spec.repo_id,
+            new_repo = repo_id,
+            old_installation = spec.installation_id,
+            new_installation = installation_id,
+            "repository identity changed; adopting"
+        );
+        spec.repo_id = repo_id;
+        spec.installation_id = installation_id;
+        spec.default_branch = default_branch;
+        {
+            let mut repos = state.repos.write().await;
+            if let Some(current) = repos
+                .iter_mut()
+                .find(|current| current.full_name().eq_ignore_ascii_case(full_name))
+            {
+                *current = spec.clone();
+            }
+        }
+        if let Err(err) = bootstrap_spec(state, &spec).await {
+            warn!(repo = %spec.full_name(), error = %err, "bootstrap after webhook failed");
+        }
+        return;
+    }
+
+    let (Some(owner), Some(name), Some(installation_id)) = (owner, name, installation_id) else {
+        return;
+    };
+    let spec = RepoSpec {
+        repo_id,
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+        installation_id,
+        default_branch: default_branch.unwrap_or("main").to_owned(),
+    };
+    match bootstrap_spec(state, &spec).await {
+        Ok(()) => {
+            let mut repos = state.repos.write().await;
+            if !repos.iter().any(|repo| repo.repo_id == spec.repo_id) {
+                repos.push(spec.clone());
+            }
+            info!(repo = %spec.full_name(), "repository discovered from webhook");
+        }
+        Err(err) => {
+            debug!(
+                repo = %spec.full_name(),
+                error = %err,
+                "no usable config; not managing"
+            );
+        }
+    }
+}
+
+pub async fn config_for(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
+    let content = state
+        .github
+        .file(
+            spec.installation_id,
+            &spec.owner,
+            &spec.name,
+            CONFIG_PATH,
+            &spec.default_branch,
+        )
+        .await?;
+    let yaml = decode_content(&content)?;
+    let config = RepoConfig::parse(&yaml)?;
+    state
+        .configs
+        .write()
+        .await
+        .insert(spec.repo_id, config.clone());
+    Ok(config)
+}
+
+pub async fn reconcile_all(state: Arc<AppState>) {
+    discover_repos(&state).await;
+    let _guard = state.lock.lock().await;
+    let specs = state.repos.read().await.clone();
+    for spec in &specs {
+        if let Err(err) = reconcile_repo(&state, spec).await {
+            warn!(repo = %spec.full_name(), error = %err, "reconcile failed");
+        }
+    }
+}
+
+async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
+    let config = config_for(state, spec).await?;
+    let token = state.github.token(spec.installation_id).await?;
+    let mirror = state
+        .git
+        .ensure_mirror(&spec.owner, &spec.name, &token)
+        .await?;
+    state.git.fetch(&mirror, &token).await?;
+    let base_oid = state.git.remote_tip(&mirror, &config.base).await?;
+
+    let pulls = state
+        .github
+        .open_pulls(spec.installation_id, &spec.owner, &spec.name, &config.base)
+        .await?;
+
+    for pull in &pulls {
+        if let Err(err) = reconcile_pull(state, spec, &config, &mirror, &base_oid, pull).await {
+            warn!(repo = %spec.full_name(), pr = pull.number, error = %err, "PR reconcile failed");
+        }
+    }
+
+    // A user run can outlive its PR. Report it instead of leaving the watch and
+    // the transient "dispatched CI" comment behind.
+    let open: HashSet<u64> = pulls.iter().map(|pull| pull.number).collect();
+    for (number, _) in state.storage.list_watches(spec.repo_id)? {
+        if open.contains(&number) {
+            continue;
+        }
+        let still_open = state
+            .github
+            .pull(spec.installation_id, &spec.owner, &spec.name, number)
+            .await
+            .is_ok_and(|pull| pull.state.eq_ignore_ascii_case("open"));
+        if still_open {
+            continue;
+        }
+        if let Err(err) = report_user_run(state, spec, &config, number, true).await {
+            warn!(repo = %spec.full_name(), pr = number, error = %err, "cannot close user-run watch");
+        }
+    }
+
+    // Recovery: never let a stale ACTIVE record block the queue.
+    if let Some(number) = state.storage.active(spec.repo_id, &config.base)? {
+        let stale = match state.storage.get_pr(spec.repo_id, number)? {
+            Some(pr) => !pr.state()?.is_active(),
+            None => true,
+        };
+        if stale {
+            warn!(repo = %spec.full_name(), pr = number, "clearing stale active attempt");
+            state.storage.clear_active(spec.repo_id, &config.base)?;
+        }
+    }
+
+    advance(state, spec, &config, &mirror).await
+}
+
+async fn reconcile_pull(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    mirror: &std::path::Path,
+    base_oid: &str,
+    pull: &PullRequest,
+) -> Result<()> {
+    let now = now();
+    report_user_run(state, spec, config, pull.number, false).await?;
+    let snapshot = snapshot(pull);
+    let existing = state.storage.get_pr(spec.repo_id, pull.number)?;
+
+    // Forks cannot be rebased or dispatched; track them as candidates only.
+    let same_repo = snapshot.head_repo_full_name.as_deref() == Some(&spec.full_name());
+    let cached = existing
+        .as_ref()
+        .filter(|pr| pr.head_sha == pull.head.sha && !pr.patch_id.is_empty())
+        .map(|pr| pr.patch_id.clone());
+    let patch = if let Some(patch) = cached {
+        patch
+    } else if same_repo && pull.state == "open" {
+        match state.git.patch_id(mirror, base_oid, &pull.head.sha).await {
+            Ok(patch) => patch,
+            Err(err) => {
+                warn!(pr = pull.number, error = %err, "cannot compute patch-id");
+                existing
+                    .as_ref()
+                    .map(|pr| pr.patch_id.clone())
+                    .unwrap_or_default()
+            }
+        }
+    } else {
+        existing
+            .as_ref()
+            .map(|pr| pr.patch_id.clone())
+            .unwrap_or_default()
+    };
+
+    let patch_changed = existing
+        .as_ref()
+        .map(|pr| pr.patch_id != patch)
+        .unwrap_or(true);
+
+    let mut record = existing.clone().unwrap_or_else(|| PrRecord {
+        author: pull.user.login.clone(),
+        author_id: pull.user.id,
+        base: config.base.clone(),
+        head_ref: pull.head.r#ref.clone().unwrap_or_default(),
+        head_sha: pull.head.sha.clone(),
+        state: State::Candidate.as_u8(),
+        base_oid: None,
+        tested_sha: None,
+        check_run_id: None,
+        check_run_sha: None,
+        run_id: None,
+        patch_id: patch.clone(),
+        enqueued_by: None,
+        enqueued_by_id: None,
+        enqueued_patch_id: None,
+        attempts: 0,
+        generation: 0,
+        enqueued_at: 0,
+        comment_id: None,
+        last_run_at: None,
+        last_run_id: None,
+        last_error: None,
+        updated_at: now,
+    });
+
+    record.author = pull.user.login.clone();
+    record.author_id = pull.user.id;
+    record.base = config.base.clone();
+    record.head_ref = pull.head.r#ref.clone().unwrap_or_default();
+    record.head_sha = pull.head.sha.clone();
+    record.patch_id = patch.clone();
+    record.updated_at = now;
+    state.storage.put_pr(spec.repo_id, pull.number, &record)?;
+
+    // A changed patch aborts an active attempt and re-evaluates the enqueue.
+    if patch_changed && record.state()?.is_active() {
+        fail(state, spec, pull.number, "superseded by a push").await;
+        record = state
+            .storage
+            .get_pr(spec.repo_id, pull.number)?
+            .context("PR disappeared")?;
+    }
+
+    let excluded = config.excluded_by(&snapshot.labels);
+    if let Some(label) = excluded {
+        if record.state()? != State::Excluded {
+            state.storage.exclude(spec.repo_id, pull.number, now)?;
+            state
+                .github
+                .comment(
+                    spec.installation_id,
+                    &spec.owner,
+                    &spec.name,
+                    pull.number,
+                    &format!("anastome: excluded by label `{label}`."),
+                )
+                .await
+                .ok();
+        }
+        return Ok(());
+    }
+
+    if record.state()? == State::Excluded {
+        state
+            .storage
+            .set_state(spec.repo_id, pull.number, State::Candidate, now)?;
+        record = state
+            .storage
+            .get_pr(spec.repo_id, pull.number)?
+            .context("PR disappeared")?;
+    }
+
+    if !same_repo || pull.draft {
+        let state_now = record.state()?;
+        if state_now.is_active()
+            && let Err(err) = complete_check_run(
+                state,
+                spec,
+                &record,
+                "cancelled",
+                "anastome: PR is a draft",
+                "The PR was converted to a draft.",
+            )
+            .await
+        {
+            warn!(pr = pull.number, error = %err, "cannot cancel check run");
+        }
+        if state_now != State::Candidate {
+            state
+                .storage
+                .dequeue_for_draft(spec.repo_id, pull.number, now)?;
+        }
+        return Ok(());
+    }
+
+    // A manual enqueue is valid only for the patch it was issued for. Compare
+    // against enqueued_patch_id, not the record's last-seen patch: an enqueue
+    // can legitimately arrive before the push webhook updates the record.
+    let enqueue_valid = record.enqueued_patch_id.as_deref() == Some(patch.as_str());
+    let state_now = record.state()?;
+    if record.enqueued_by.is_some()
+        && !enqueue_valid
+        && matches!(state_now, State::Queued | State::Failed | State::Candidate)
+    {
+        void_enqueue(state, spec, pull.number, now)?;
+        record = state
+            .storage
+            .get_pr(spec.repo_id, pull.number)?
+            .context("PR disappeared")?;
+    }
+
+    let auto = config.is_auto_author(&pull.user.login);
+    let has_room = queue_depth(state, spec, &config.base)? < config.limits.max_queue;
+    if patch_changed && auto && (record.state()? == State::Queued || has_room) {
+        state
+            .storage
+            .enqueue(spec.repo_id, pull.number, None, &patch, now)?;
+        record = state
+            .storage
+            .get_pr(spec.repo_id, pull.number)?
+            .context("PR disappeared")?;
+    }
+
+    if auto && matches!(record.state()?, State::Candidate) && has_room {
+        state
+            .storage
+            .enqueue(spec.repo_id, pull.number, None, &patch, now)?;
+    }
+
+    Ok(())
+}
+
+/// Report the result of a user-triggered `@anastome run` once all required
+/// checks on the dispatched SHA are completed (or the CI timeout passes).
+async fn report_user_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    number: u64,
+    closed: bool,
+) -> Result<()> {
+    let Some(watch) = state.storage.get_watch(spec.repo_id, number)? else {
+        return Ok(());
+    };
+    let checks = state
+        .github
+        .checks(
+            spec.installation_id,
+            &spec.owner,
+            &spec.name,
+            &watch.head_sha,
+        )
+        .await
+        .unwrap_or_default();
+    let all_done = config.ci.required_checks.iter().all(|name| {
+        checks
+            .iter()
+            .any(|check| &check.name == name && check.status == "completed")
+    });
+    let timed_out = now() - watch.requested_at > config.ci.timeout.as_secs() as i64;
+    if !all_done && !timed_out && !closed {
+        return Ok(());
+    }
+
+    let summary = format_check_summary(&checks, &config.ci.required_checks);
+    let status = if closed && !all_done {
+        "was interrupted by the PR closing".to_owned()
+    } else if timed_out && !all_done {
+        "timed out".to_owned()
+    } else {
+        match required_outcome(&checks, &config.ci.required_checks) {
+            CheckOutcome::Success => "passed".to_owned(),
+            CheckOutcome::Failed(name) => format!("failed (`{name}`)"),
+            CheckOutcome::Pending => "did not finish".to_owned(),
+        }
+    };
+    let mut body = format!("anastome: CI on {} {status}.", watch.head_sha);
+    if let Some(summary) = summary {
+        body.push_str("\n\n");
+        body.push_str(&summary);
+    }
+    state
+        .github
+        .comment(spec.installation_id, &spec.owner, &spec.name, number, &body)
+        .await?;
+    if let Some(id) = watch.dispatch_comment_id
+        && let Err(err) = state
+            .github
+            .delete_comment(spec.installation_id, &spec.owner, &spec.name, id)
+            .await
+    {
+        warn!(pr = number, comment = id, error = %err, "cannot delete dispatch comment");
+    }
+    state.storage.clear_watch(spec.repo_id, number)?;
+    Ok(())
+}
+
+async fn ensure_check_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    pr: &PrRecord,
+    summary: &str,
+) -> Result<()> {
+    let Some(sha) = pr.tested_sha.as_deref() else {
+        return Ok(());
+    };
+    let title = "anastome is testing this head";
+    if let (Some(id), Some(existing)) = (pr.check_run_id, pr.check_run_sha.as_deref())
+        && existing == sha
+    {
+        state
+            .github
+            .update_check_run(
+                spec.installation_id,
+                &CheckRunUpdate {
+                    owner: &spec.owner,
+                    repo: &spec.name,
+                    id,
+                    status: "in_progress",
+                    conclusion: None,
+                    title,
+                    summary,
+                },
+            )
+            .await
+            .context("reset check run")?;
+        return Ok(());
+    }
+    let id = state
+        .github
+        .create_check_run(
+            spec.installation_id,
+            &CheckRunSpec {
+                owner: &spec.owner,
+                repo: &spec.name,
+                name: CHECK_NAME,
+                head_sha: sha,
+                title,
+                summary,
+            },
+        )
+        .await
+        .context("create check run")?;
+    state
+        .storage
+        .set_check_run(spec.repo_id, number, id, sha, now())?;
+    Ok(())
+}
+
+async fn complete_check_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    pr: &PrRecord,
+    conclusion: &str,
+    title: &str,
+    summary: &str,
+) -> Result<()> {
+    let (Some(id), Some(sha)) = (pr.check_run_id, pr.check_run_sha.as_deref()) else {
+        return Ok(());
+    };
+    if pr.tested_sha.as_deref() != Some(sha) {
+        return Ok(());
+    }
+    state
+        .github
+        .update_check_run(
+            spec.installation_id,
+            &CheckRunUpdate {
+                owner: &spec.owner,
+                repo: &spec.name,
+                id,
+                status: "completed",
+                conclusion: Some(conclusion),
+                title,
+                summary,
+            },
+        )
+        .await
+        .context("complete check run")?;
+    Ok(())
+}
+
+async fn fail_check(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    conclusion: &str,
+    reason: &str,
+) {
+    let Ok(Some(pr)) = state.storage.get_pr(spec.repo_id, number) else {
+        return;
+    };
+    if let Err(err) = complete_check_run(
+        state,
+        spec,
+        &pr,
+        conclusion,
+        "anastome: attempt ended",
+        reason,
+    )
+    .await
+    {
+        warn!(pr = number, error = %err, "cannot complete check run");
+    }
+}
+
+fn queue_depth(state: &AppState, spec: &RepoSpec, base: &str) -> Result<usize> {
+    Ok(state
+        .storage
+        .list_prs(spec.repo_id)?
+        .into_iter()
+        .filter(|(_, pr)| pr.base == base && pr.state == State::Queued.as_u8())
+        .count())
+}
+
+fn void_enqueue(state: &AppState, spec: &RepoSpec, number: u64, now: i64) -> Result<()> {
+    let mut pr = state
+        .storage
+        .get_pr(spec.repo_id, number)?
+        .context("PR disappeared")?;
+    if pr.state()?.is_active() {
+        bail!("PR #{number} is active");
+    }
+    pr.state = State::Candidate.as_u8();
+    pr.enqueued_by = None;
+    pr.enqueued_by_id = None;
+    pr.enqueued_patch_id = None;
+    pr.updated_at = now;
+    state.storage.put_pr(spec.repo_id, number, &pr)
+}
+
+async fn advance(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    mirror: &std::path::Path,
+) -> Result<()> {
+    if let Some(number) = state.storage.active(spec.repo_id, &config.base)? {
+        let pr = state
+            .storage
+            .get_pr(spec.repo_id, number)?
+            .context("active PR disappeared")?;
+        return step(state, spec, config, mirror, number, pr).await;
+    }
+
+    let Some((number, pr)) = state.storage.next_queued(spec.repo_id, &config.base)? else {
+        return Ok(());
+    };
+    let token = state.github.token(spec.installation_id).await?;
+    let base_oid = state.git.remote_tip(mirror, &config.base).await?;
+
+    let head = pr.head_sha.clone();
+    let outcome = match state
+        .git
+        .rebase_onto(mirror, &head, &base_oid, &config.committer)
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            fail(state, spec, number, &format!("rebase failed: {err}")).await;
+            return Ok(());
+        }
+    };
+    let tested = match outcome {
+        RebaseOutcome::UpToDate => head.clone(),
+        RebaseOutcome::Rewritten(sha) => {
+            if let Err(err) = state
+                .git
+                .push_lease(mirror, &token, &pr.head_ref, &head, &sha)
+                .await
+            {
+                fail(
+                    state,
+                    spec,
+                    number,
+                    &format!("cannot push the rebased branch: {err}"),
+                )
+                .await;
+                return Ok(());
+            }
+            sha
+        }
+        RebaseOutcome::Empty => {
+            fail(state, spec, number, "PR has no commits").await;
+            return Ok(());
+        }
+        RebaseOutcome::Conflict => {
+            fail(state, spec, number, "rebase conflict; resolve it and push").await;
+            return Ok(());
+        }
+    };
+
+    state
+        .storage
+        .begin_attempt(spec.repo_id, number, &base_oid, &head, &tested, now())?;
+    let pr = state
+        .storage
+        .get_pr(spec.repo_id, number)?
+        .context("PR disappeared")?;
+    step(state, spec, config, mirror, number, pr).await
+}
+
+async fn step(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    _mirror: &std::path::Path,
+    number: u64,
+    pr: PrRecord,
+) -> Result<()> {
+    let now = now();
+    match pr.state()? {
+        State::Rebasing | State::Dispatching => {
+            let Some(tested) = pr.tested_sha.clone() else {
+                fail(state, spec, number, "attempt without tested_sha").await;
+                return Ok(());
+            };
+            let base_oid = pr.base_oid.clone().unwrap_or_default();
+            let summary = format!("Base tip `{base_oid}`; testing `{tested}`.");
+            if let Err(err) = ensure_check_run(state, spec, number, &pr, &summary).await {
+                fail(
+                    state,
+                    spec,
+                    number,
+                    &format!("cannot publish check run: {err}"),
+                )
+                .await;
+                return Ok(());
+            }
+            let mut run_id = None;
+            for workflow in &config.ci.workflows {
+                match state
+                    .github
+                    .dispatch(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        workflow,
+                        &pr.head_ref,
+                    )
+                    .await
+                {
+                    Ok(id) => run_id = id.or(run_id),
+                    Err(err) => {
+                        fail(
+                            state,
+                            spec,
+                            number,
+                            &format!("cannot dispatch `{workflow}`: {err}"),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+            state
+                .storage
+                .set_run(spec.repo_id, number, run_id, State::Testing, now)?;
+            Ok(())
+        }
+        State::Testing => {
+            let tested = pr
+                .tested_sha
+                .clone()
+                .context("attempt without tested_sha")?;
+            let checks = state
+                .github
+                .checks(spec.installation_id, &spec.owner, &spec.name, &tested)
+                .await?;
+            let summary = format_check_summary(&checks, &config.ci.required_checks);
+            if now - pr.updated_at > config.ci.timeout.as_secs() as i64 {
+                fail_with_detail(state, spec, number, "CI timed out", summary.as_deref()).await;
+                return Ok(());
+            }
+            let outcome = required_outcome(&checks, &config.ci.required_checks);
+            match outcome {
+                CheckOutcome::Pending => Ok(()),
+                CheckOutcome::Failed(name) => {
+                    fail_with_detail(
+                        state,
+                        spec,
+                        number,
+                        &format!("required check `{name}` failed"),
+                        summary.as_deref(),
+                    )
+                    .await;
+                    Ok(())
+                }
+                CheckOutcome::Success => {
+                    state
+                        .storage
+                        .set_state(spec.repo_id, number, State::Merging, now)?;
+                    Ok(())
+                }
+            }
+        }
+        State::Merging => {
+            let tested = pr
+                .tested_sha
+                .clone()
+                .context("attempt without tested_sha")?;
+            let base_oid = pr.base_oid.clone().context("attempt without base_oid")?;
+            let token = state.github.token(spec.installation_id).await?;
+            let mirror = state
+                .git
+                .ensure_mirror(&spec.owner, &spec.name, &token)
+                .await?;
+            state.git.fetch(&mirror, &token).await?;
+            let tip = state.git.remote_tip(&mirror, &config.base).await?;
+            if tip != base_oid {
+                return requeue(state, spec, config, number, "base moved").await;
+            }
+            if !state.git.is_linear(&mirror, &base_oid, &tested).await? {
+                return requeue(state, spec, config, number, "head is not linear").await;
+            }
+
+            let summary = format!(
+                "Required checks passed. Head `{tested}` is on base tip `{base_oid}` and the feature branch has no merge commits."
+            );
+            if let Err(err) =
+                complete_check_run(state, spec, &pr, "success", "Ready to merge", &summary).await
+            {
+                fail(
+                    state,
+                    spec,
+                    number,
+                    &format!("cannot publish check run: {err}"),
+                )
+                .await;
+                return Ok(());
+            }
+
+            match state
+                .github
+                .merge(
+                    spec.installation_id,
+                    &spec.owner,
+                    &spec.name,
+                    number,
+                    &tested,
+                )
+                .await?
+            {
+                MergeOutcome::Merged { sha } => {
+                    state.storage.finish_attempt(
+                        spec.repo_id,
+                        number,
+                        State::Merged,
+                        Some("merged"),
+                        None,
+                        now,
+                    )?;
+                    // The merge commit is only on the remote until we fetch.
+                    if let Err(err) = state.git.fetch(&mirror, &token).await {
+                        warn!(pr = number, error = %err, "post-merge fetch failed");
+                    }
+                    let audit = state.git.audit_merge(&mirror, &sha, &base_oid).await;
+                    if let Err(err) = &audit {
+                        warn!(pr = number, merge = %sha, error = %err, "I5 audit failed");
+                        state
+                            .github
+                            .comment(
+                                spec.installation_id,
+                                &spec.owner,
+                                &spec.name,
+                                number,
+                                &format!(
+                                    "anastome: **audit failed** for merge {sha}: {err}. \
+                                     The semi-linear invariant may have been violated."
+                                ),
+                            )
+                            .await
+                            .ok();
+                    }
+
+                    let checks = state
+                        .github
+                        .checks(spec.installation_id, &spec.owner, &spec.name, &tested)
+                        .await
+                        .unwrap_or_default();
+                    let mut body = format!("anastome: merged as {sha} (tested head {tested}).");
+                    if let Some(summary) = format_check_summary(&checks, &config.ci.required_checks)
+                    {
+                        body.push_str("\n\n");
+                        body.push_str(&summary);
+                    }
+                    if audit.is_ok() {
+                        body.push_str("\n\nAudit: semi-linear shape verified.");
+                    }
+                    clear_status(state, spec, number).await;
+                    state
+                        .github
+                        .comment(spec.installation_id, &spec.owner, &spec.name, number, &body)
+                        .await
+                        .ok();
+                    Ok(())
+                }
+                MergeOutcome::HeadMoved => requeue(state, spec, config, number, "head moved").await,
+                MergeOutcome::Rejected { status, message } => {
+                    if message.contains("Base branch")
+                        || message.to_ascii_lowercase().contains("up to date")
+                    {
+                        return requeue(state, spec, config, number, "base moved").await;
+                    }
+                    fail(
+                        state,
+                        spec,
+                        number,
+                        &format!("merge rejected ({status}): {message}"),
+                    )
+                    .await;
+                    Ok(())
+                }
+            }
+        }
+        State::Queued | State::Candidate | State::Failed | State::Merged | State::Excluded => {
+            Ok(())
+        }
+    }
+}
+
+async fn requeue(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    number: u64,
+    reason: &str,
+) -> Result<()> {
+    let now = now();
+    let mut pr = state
+        .storage
+        .get_pr(spec.repo_id, number)?
+        .context("PR disappeared")?;
+    if let Err(err) =
+        complete_check_run(state, spec, &pr, "cancelled", "anastome: retesting", reason).await
+    {
+        warn!(pr = number, error = %err, "cannot cancel check run");
+    }
+    if pr.attempts + 1 >= config.limits.max_attempts {
+        fail(
+            state,
+            spec,
+            number,
+            &format!(
+                "giving up after {} attempts: {reason}",
+                config.limits.max_attempts
+            ),
+        )
+        .await;
+        return Ok(());
+    }
+    pr.state = State::Queued.as_u8();
+    pr.attempts = pr.attempts.saturating_add(1);
+    pr.updated_at = now;
+    pr.last_error = Some(reason.to_owned());
+    state.storage.put_pr(spec.repo_id, number, &pr)?;
+    clear_active(state, spec, number)?;
+    Ok(())
+}
+
+fn clear_active(state: &AppState, spec: &RepoSpec, number: u64) -> Result<()> {
+    if let Some(pr) = state.storage.get_pr(spec.repo_id, number)? {
+        state.storage.finish_attempt(
+            spec.repo_id,
+            number,
+            State::Queued,
+            Some("requeued"),
+            pr.last_error.as_deref(),
+            now(),
+        )?;
+    }
+    Ok(())
+}
+
+async fn post_status(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    body: &str,
+) -> Result<u64> {
+    let id = state
+        .github
+        .comment(spec.installation_id, &spec.owner, &spec.name, number, body)
+        .await?;
+    state.storage.add_comment_id(spec.repo_id, number, id)?;
+    Ok(id)
+}
+
+async fn clear_status(state: &Arc<AppState>, spec: &RepoSpec, number: u64) {
+    match state.storage.take_comment_ids(spec.repo_id, number) {
+        Ok(ids) => {
+            for id in ids {
+                if let Err(err) = state
+                    .github
+                    .delete_comment(spec.installation_id, &spec.owner, &spec.name, id)
+                    .await
+                {
+                    warn!(pr = number, comment = id, error = %err, "cannot delete status comment");
+                }
+            }
+        }
+        Err(err) => warn!(pr = number, error = %err, "cannot take status comments"),
+    }
+}
+
+async fn fail(state: &Arc<AppState>, spec: &RepoSpec, number: u64, reason: &str) {
+    fail_with_detail(state, spec, number, reason, None).await;
+}
+
+async fn fail_with_detail(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    reason: &str,
+    detail: Option<&str>,
+) {
+    let _ = state.storage.finish_attempt(
+        spec.repo_id,
+        number,
+        State::Failed,
+        Some(reason),
+        Some(reason),
+        now(),
+    );
+    fail_check(state, spec, number, "failure", reason).await;
+    let mut body = format!("anastome: {reason}");
+    if let Some(detail) = detail {
+        body.push_str("\n\n");
+        body.push_str(detail);
+    }
+    clear_status(state, spec, number).await;
+    state
+        .github
+        .comment(spec.installation_id, &spec.owner, &spec.name, number, &body)
+        .await
+        .ok();
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckOutcome {
+    Pending,
+    Failed(String),
+    Success,
+}
+
+fn required_outcome(checks: &[CheckRun], required: &[String]) -> CheckOutcome {
+    for name in required {
+        let Some(check) = checks.iter().find(|check| &check.name == name) else {
+            return CheckOutcome::Pending;
+        };
+        if check.status != "completed" {
+            return CheckOutcome::Pending;
+        }
+        match check.conclusion.as_deref() {
+            Some("success") | Some("neutral") | Some("skipped") => {}
+            _ => return CheckOutcome::Failed(name.clone()),
+        }
+    }
+    CheckOutcome::Success
+}
+
+fn format_check_summary(checks: &[CheckRun], required: &[String]) -> Option<String> {
+    if required.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(required.len());
+    for name in required {
+        let line = match checks.iter().find(|check| &check.name == name) {
+            Some(check) => {
+                let conclusion = check.conclusion.as_deref().unwrap_or("unknown");
+                match &check.html_url {
+                    Some(url) => format!("- `{name}`: {conclusion} — {url}"),
+                    None => format!("- `{name}`: {conclusion}"),
+                }
+            }
+            None => format!("- `{name}`: not reported"),
+        };
+        lines.push(line);
+    }
+    Some(format!("Checks:\n{}", lines.join("\n")))
+}
+
+fn snapshot(pull: &PullRequest) -> PrSnapshot {
+    PrSnapshot {
+        number: pull.number,
+        author: pull.user.login.clone(),
+        base: pull
+            .base
+            .r#ref
+            .clone()
+            .unwrap_or_else(|| pull.base.sha.clone()),
+        head_ref: pull.head.r#ref.clone().unwrap_or_default(),
+        head_sha: pull.head.sha.clone(),
+        head_repo_full_name: pull.head.repo.as_ref().map(|repo| repo.full_name.clone()),
+        state: pull.state.clone(),
+        draft: pull.draft,
+        labels: pull.labels(),
+    }
+}
+
+pub async fn handle_comment(state: Arc<AppState>, payload: Value) -> Result<()> {
+    if payload.get("action").and_then(Value::as_str) != Some("created") {
+        return Ok(());
+    }
+    if payload.pointer("/issue/pull_request").is_none() {
+        return Ok(());
+    }
+    let Some(repo_id) = payload.pointer("/repository/id").and_then(Value::as_u64) else {
+        return Ok(());
+    };
+    let Some(number) = payload.pointer("/issue/number").and_then(Value::as_u64) else {
+        return Ok(());
+    };
+    let Some(body) = payload.pointer("/comment/body").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(login) = payload
+        .pointer("/comment/user/login")
+        .and_then(Value::as_str)
+    else {
+        return Ok(());
+    };
+    let user_id = payload
+        .pointer("/comment/user/id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let spec = {
+        let repos = state.repos.read().await;
+        repos.iter().find(|repo| repo.repo_id == repo_id).cloned()
+    };
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    let config = config_for(&state, &spec).await?;
+
+    // A command may arrive before the first reconcile has tracked the PR.
+    if state.storage.get_pr(spec.repo_id, number)?.is_none() {
+        let _guard = state.lock.lock().await;
+        if let Err(err) = reconcile_repo(&state, &spec).await {
+            warn!(repo = %spec.full_name(), pr = number, error = %err, "pre-command reconcile failed");
+        }
+    }
+
+    if login.eq_ignore_ascii_case(&state.bot_login) {
+        return Ok(());
+    }
+
+    match commands::parse(&config.commands.prefix, body) {
+        Parsed::NotAddressed => Ok(()),
+        Parsed::Help => {
+            state
+                .github
+                .comment(
+                    spec.installation_id,
+                    &spec.owner,
+                    &spec.name,
+                    number,
+                    &format!("anastome: {}", commands::HELP),
+                )
+                .await?;
+            Ok(())
+        }
+        Parsed::Unknown => {
+            state
+                .github
+                .comment(
+                    spec.installation_id,
+                    &spec.owner,
+                    &spec.name,
+                    number,
+                    &format!("anastome: unknown command. {}", commands::HELP),
+                )
+                .await?;
+            Ok(())
+        }
+        Parsed::Command(command) => {
+            let result = run_command(
+                state.clone(),
+                &spec,
+                &config,
+                number,
+                login,
+                user_id,
+                command,
+            )
+            .await;
+            if let Err(err) = &result {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        &format!("anastome: command failed: {err}"),
+                    )
+                    .await
+                    .ok();
+            }
+            result
+        }
+    }
+}
+
+async fn run_command(
+    state: Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    number: u64,
+    login: &str,
+    user_id: u64,
+    command: Command,
+) -> Result<()> {
+    let pull = state
+        .github
+        .pull(spec.installation_id, &spec.owner, &spec.name, number)
+        .await?;
+    if pull.merged || !pull.state.eq_ignore_ascii_case("open") {
+        state
+            .github
+            .comment(
+                spec.installation_id,
+                &spec.owner,
+                &spec.name,
+                number,
+                "anastome: this PR is already merged or closed.",
+            )
+            .await
+            .ok();
+        return Ok(());
+    }
+    let is_author = pull.user.login.eq_ignore_ascii_case(login);
+
+    let full_name = spec.full_name();
+    let same_repo = pull
+        .head
+        .repo
+        .as_ref()
+        .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&full_name));
+    if !same_repo {
+        state
+            .github
+            .comment(
+                spec.installation_id,
+                &spec.owner,
+                &spec.name,
+                number,
+                "anastome: fork PRs are not supported.",
+            )
+            .await?;
+        return Ok(());
+    }
+    if pull.base.r#ref.as_deref() != Some(config.base.as_str()) {
+        state
+            .github
+            .comment(
+                spec.installation_id,
+                &spec.owner,
+                &spec.name,
+                number,
+                &format!("anastome: this bot only manages `{}`.", config.base),
+            )
+            .await?;
+        return Ok(());
+    }
+
+    let role: Option<Role> = match state
+        .github
+        .permission(spec.installation_id, &spec.owner, &spec.name, login)
+        .await
+    {
+        Ok(role) => role,
+        Err(err) => {
+            warn!(pr = number, user = login, error = %err, "permission lookup failed");
+            None
+        }
+    };
+
+    let has_role = |roles: &[Role]| role.is_some_and(|role| config.role_allowed(roles, role));
+
+    match command {
+        Command::Enqueue => {
+            if !has_role(&config.commands.enqueue_roles) {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: you need write access to enqueue.",
+                    )
+                    .await?;
+                return Ok(());
+            }
+            if pull.draft {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: mark the PR ready for review first.",
+                    )
+                    .await?;
+                return Ok(());
+            }
+            let token = state.github.token(spec.installation_id).await?;
+            let mirror = state
+                .git
+                .ensure_mirror(&spec.owner, &spec.name, &token)
+                .await?;
+            state.git.fetch(&mirror, &token).await?;
+            let base_oid = state.git.remote_tip(&mirror, &config.base).await?;
+            let patch = state
+                .git
+                .patch_id(&mirror, &base_oid, &pull.head.sha)
+                .await?;
+            state.storage.set_head(
+                spec.repo_id,
+                number,
+                &pull.head.r#ref.clone().unwrap_or_default(),
+                &pull.head.sha,
+                &patch,
+                now(),
+            )?;
+            state
+                .storage
+                .enqueue(spec.repo_id, number, Some((login, user_id)), &patch, now())?;
+            post_status(&state, spec, number, "anastome: queued.").await?;
+            Ok(())
+        }
+        Command::Run { rebase } => {
+            if !(has_role(&config.commands.run_roles) || is_author) {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: only the PR author or a writer may run CI.",
+                    )
+                    .await?;
+                return Ok(());
+            }
+            if state.storage.active(spec.repo_id, &config.base)? == Some(number) {
+                post_status(
+                    &state,
+                    spec,
+                    number,
+                    "anastome: this PR is already being processed.",
+                )
+                .await?;
+                return Ok(());
+            }
+            if let Some(tracked) = state.storage.get_pr(spec.repo_id, number)?
+                && let Some(at) = tracked.last_run_at
+            {
+                let cooldown = config.commands.run_cooldown.as_secs() as i64;
+                let left = cooldown - (now() - at);
+                if left > 0 {
+                    post_status(
+                        &state,
+                        spec,
+                        number,
+                        &format!("anastome: run cooldown, try again in {left}s."),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+            let token = state.github.token(spec.installation_id).await?;
+            let mirror = state
+                .git
+                .ensure_mirror(&spec.owner, &spec.name, &token)
+                .await?;
+            state.git.fetch(&mirror, &token).await?;
+            let mut head = pull.head.sha.clone();
+            if rebase {
+                let base_oid = state.git.remote_tip(&mirror, &config.base).await?;
+                match state
+                    .git
+                    .rebase_onto(&mirror, &head, &base_oid, &config.committer)
+                    .await?
+                {
+                    RebaseOutcome::UpToDate => {}
+                    RebaseOutcome::Rewritten(sha) => {
+                        let branch = pull.head.r#ref.clone().unwrap_or_default();
+                        state
+                            .git
+                            .push_lease(&mirror, &token, &branch, &head, &sha)
+                            .await?;
+                        head = sha;
+                    }
+                    RebaseOutcome::Conflict => {
+                        state
+                            .github
+                            .comment(
+                                spec.installation_id,
+                                &spec.owner,
+                                &spec.name,
+                                number,
+                                "anastome: rebase conflict; nothing dispatched.",
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                    RebaseOutcome::Empty => {
+                        state
+                            .github
+                            .comment(
+                                spec.installation_id,
+                                &spec.owner,
+                                &spec.name,
+                                number,
+                                "anastome: PR has no commits.",
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            let mut run_id = None;
+            for workflow in &config.ci.workflows {
+                run_id = state
+                    .github
+                    .dispatch(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        workflow,
+                        &pull.head.r#ref.clone().unwrap_or_default(),
+                    )
+                    .await?
+                    .or(run_id);
+            }
+            state
+                .storage
+                .set_last_run(spec.repo_id, number, run_id.unwrap_or(0), now())?;
+            let message = match run_id {
+                Some(id) => {
+                    format!("anastome: dispatched run {id} on {head}; I'll report the checks.")
+                }
+                None => format!("anastome: dispatched CI on {head}; I'll report the checks."),
+            };
+            let dispatch_comment = post_status(&state, spec, number, &message).await?;
+            state.storage.set_watch(
+                spec.repo_id,
+                number,
+                &WatchRecord {
+                    head_sha: head.clone(),
+                    requested_at: now(),
+                    dispatch_comment_id: Some(dispatch_comment),
+                },
+            )?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
+        CheckRun {
+            name: name.into(),
+            status: status.into(),
+            conclusion: conclusion.map(str::to_owned),
+            head_sha: "a".repeat(40),
+            html_url: None,
+        }
+    }
+
+    #[test]
+    fn formats_check_summary() {
+        let required = vec!["a".to_string(), "b".to_string()];
+        let checks = vec![
+            CheckRun {
+                html_url: Some("https://example.test/a".into()),
+                ..check("a", "completed", Some("success"))
+            },
+            check("b", "completed", Some("success")),
+        ];
+        let summary = format_check_summary(&checks, &required).unwrap();
+        assert!(summary.contains("`a`: success — https://example.test/a"));
+        assert!(summary.contains("`b`: success"));
+        assert!(summary.contains("Checks:"));
+    }
+
+    #[test]
+    fn required_checks_must_all_be_green() {
+        let required = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            required_outcome(&[check("a", "completed", Some("success"))], &required),
+            CheckOutcome::Pending
+        );
+        assert_eq!(
+            required_outcome(
+                &[
+                    check("a", "completed", Some("success")),
+                    check("b", "in_progress", None)
+                ],
+                &required
+            ),
+            CheckOutcome::Pending
+        );
+        assert_eq!(
+            required_outcome(
+                &[
+                    check("a", "completed", Some("success")),
+                    check("b", "completed", Some("failure"))
+                ],
+                &required
+            ),
+            CheckOutcome::Failed("b".into())
+        );
+        assert_eq!(
+            required_outcome(
+                &[
+                    check("a", "completed", Some("success")),
+                    check("b", "completed", Some("skipped"))
+                ],
+                &required
+            ),
+            CheckOutcome::Success
+        );
+    }
+}

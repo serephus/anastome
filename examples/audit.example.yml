@@ -1,0 +1,58 @@
+# .github/workflows/anastome-audit.yml
+#
+# Independent of anastome: verifies that every push to this repository's main
+# branch is a semi-linear merge, i.e. a merge commit whose first parent is the
+# previous tip and whose second parent is based exactly on that tip.
+#
+# A violation means someone bypassed the ruleset (admin push, a stray bypass
+# actor, or a bug in the bot). It cannot be undone here; the failing workflow is
+# the alert.
+
+name: "anastome audit"
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  semi-linear:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify merge shape
+        shell: bash
+        run: |
+          before="${{ github.event.before }}"
+          after="${{ github.event.after }}"
+
+          # Initial push / branch creation: nothing to verify.
+          if [ "$before" = "0000000000000000000000000000000000000000" ]; then
+            echo "initial push, skipping"
+            exit 0
+          fi
+
+          read -r commit p1 p2 extra <<< "$(git rev-list --parents -n1 "$after")"
+
+          if [ -n "$extra" ] || [ -z "$p2" ]; then
+            echo "::error::$after is not a two-parent merge commit"
+            exit 1
+          fi
+
+          if [ "$p1" != "$before" ]; then
+            echo "::error::$after^1 = $p1, expected previous tip $before"
+            exit 1
+          fi
+
+          base=$(git merge-base "$before" "$p2")
+          if [ "$base" != "$before" ]; then
+            echo "::error::$after^2 ($p2) is not based on $before (merge-base $base)"
+            exit 1
+          fi
+
+          echo "ok: $after = merge($before, $p2)"

@@ -1,0 +1,26 @@
+{
+  "name": "anastome",
+  "url": "https://github.com/serephus/anastome",
+  "hook_attributes": {
+    "url": "https://mq.example.com/webhook",
+    "active": true
+  },
+  "redirect_url": "https://github.com/serephus/anastome",
+  "public": false,
+  "default_permissions": {
+    "contents": "write",
+    "pull_requests": "write",
+    "issues": "write",
+    "actions": "write",
+    "checks": "write",
+    "metadata": "read"
+  },
+  "default_events": [
+    "pull_request",
+    "workflow_run",
+    "check_run",
+    "push",
+    "issue_comment",
+    "installation_repositories"
+  ]
+}

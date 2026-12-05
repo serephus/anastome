@@ -1,0 +1,42 @@
+[package]
+name = "anastome"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Semi-linear merge queue for GitHub"
+license = "GLWTPL"
+repository = "https://github.com/serephus/anastome"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.23"
+clap = { version = "4", features = ["derive", "env"] }
+hex = "0.4"
+hmac = "0.13"
+octocrab = { version = "0.55", default-features = false, features = [
+  "default-client",
+  "follow-redirect",
+  "jwt-rust-crypto",
+  "retry",
+  "rustls",
+  "rustls-ring",
+  "timeout",
+] }
+redb = "5.0"
+redb-derive = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+wiremock = "0.6"
+
+[profile.release]
+lto = "thin"

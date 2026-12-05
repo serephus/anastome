@@ -1,0 +1,79 @@
+# .github/workflows/dev.yml
+#
+# This is anastome's own CI workflow, with comments added. It only runs on
+# `workflow_dispatch`: anastome dispatches it on the rebased PR head, after the
+# PR reaches the front of the queue. There is deliberately no `pull_request`
+# trigger, so no CI runs before queueing.
+#
+# anastome never edits workflows. Adding the trigger is the user's job.
+#
+# The job names below are the `ci.required_checks` entries in
+# .github/anastome.yml. Keep them stable:
+#   - ubuntu-latest-x86_64-unknown-linux-gnu-stable
+#   - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
+#   - Nix Build
+#
+# Migration notes for this trigger:
+#   - `concurrency` and `timeout-minutes` keep working.
+#   - `paths` / `paths-ignore` are NOT evaluated for workflow_dispatch. Either
+#     run unconditionally or add a gate job plus an `if: always()` verdict job
+#     whose name is the required check.
+#   - `github.event.pull_request.*` is null. Use `github.ref_name` / `github.sha`,
+#     or fetch the PR with `gh pr view`.
+#   - A check from a `pull_request` workflow reports on refs/pull/N/merge, not
+#     on the head SHA, so it cannot be a `required_checks` entry.
+
+name: Development
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.os }}-${{ matrix.target }}-${{ matrix.toolchain }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest ]
+        target: [ x86_64-unknown-linux-gnu ]
+        toolchain: [ stable, nightly ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Rust Toolchain
+        uses: hecrj/setup-rust-action@v2
+        with:
+          rust-version: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ${{ matrix.os }}-${{ matrix.target }}-${{ matrix.toolchain }}
+
+      - name: Format Check
+        run: cargo fmt --check
+
+      - name: Clippy Check
+        run: cargo clippy -- -D warnings
+
+      - name: Build
+        run: cargo build --verbose
+
+      - name: Test
+        run: cargo test --verbose
+
+  nix-build:
+    name: Nix Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - name: Building package
+        run: nix build
