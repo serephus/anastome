@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use redb_derive::{Key, Value};
 
-const FORMAT_VERSION: u64 = 1;
+const FORMAT_VERSION: u64 = 2;
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const REPOS: TableDefinition<u64, RepoRecord> = TableDefinition::new("repos");
@@ -113,8 +113,6 @@ pub struct PrRecord {
     pub state: u8,
     pub base_oid: Option<String>,
     pub tested_sha: Option<String>,
-    pub check_run_id: Option<u64>,
-    pub check_run_sha: Option<String>,
     pub run_id: Option<u64>,
     pub patch_id: String,
     pub enqueued_by: Option<String>,
@@ -588,31 +586,6 @@ impl Storage {
         Ok(generation)
     }
 
-    pub fn set_check_run(
-        &self,
-        repo_id: u64,
-        number: u64,
-        id: u64,
-        sha: &str,
-        now: i64,
-    ) -> Result<()> {
-        let txn = self.db.begin_write()?;
-        {
-            let mut prs = txn.open_table(PRS)?;
-            let key = PrKey { repo_id, number };
-            let mut pr = prs
-                .get(&key)?
-                .with_context(|| format!("PR #{number} is not tracked"))?
-                .value();
-            pr.check_run_id = Some(id);
-            pr.check_run_sha = Some(sha.to_owned());
-            pr.updated_at = now;
-            prs.insert(key, pr)?;
-        }
-        txn.commit()?;
-        Ok(())
-    }
-
     pub fn set_run(
         &self,
         repo_id: u64,
@@ -814,8 +787,6 @@ mod tests {
             state: State::Candidate.as_u8(),
             base_oid: None,
             tested_sha: None,
-            check_run_id: None,
-            check_run_sha: None,
             run_id: None,
             patch_id: "p1".into(),
             enqueued_by: None,
@@ -897,19 +868,6 @@ mod tests {
         numbers.sort_unstable();
         assert_eq!(numbers, vec![2, 3]);
         assert!(storage.list_watches(3).unwrap().is_empty());
-    }
-
-    #[test]
-    fn check_run_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
-        storage.put_pr(1, 2, &pr("main")).unwrap();
-        storage
-            .set_check_run(1, 2, 42, &"a".repeat(40), now())
-            .unwrap();
-        let stored = storage.get_pr(1, 2).unwrap().unwrap();
-        assert_eq!(stored.check_run_id, Some(42));
-        assert_eq!(stored.check_run_sha, Some("a".repeat(40)));
     }
 
     #[test]

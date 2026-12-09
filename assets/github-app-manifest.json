@@ -12,7 +12,7 @@
     "pull_requests": "write",
     "issues": "write",
     "actions": "write",
-    "checks": "write",
+    "checks": "read",
     "metadata": "read"
   },
   "default_events": [

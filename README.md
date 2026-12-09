@@ -43,21 +43,24 @@ Enabling anastome on a repository. The bot must already be running and installed
 
 3. **Make CI dispatchable.** Add a `workflow_dispatch` trigger in the workflow
    files you want anastome to enforce, and keep the job names equal to
-   `ci.required_checks`. You may want to remove the original trigger as well if
-   you want to avoid duplicate runs.
-   See [workflow.example.yml](examples/workflow.example.yml).
+   `ci.required_checks`. Remove any `pull_request` trigger: otherwise its checks
+   can satisfy the ruleset and allow a manual merge before anastome queues the
+   PR. See [workflow.example.yml](examples/workflow.example.yml).
 
    ```yaml
    on:
      workflow_dispatch:
    ```
 
-4. **Require the gate.** In the default-branch ruleset, require the `anastome`
-   check with *Require branches to be up to date before merging*, pinned to the
-   App:
+4. **Keep your required checks.** In the default-branch ruleset, require the
+   job names listed in `ci.required_checks` — the same checks you already use —
+   and enable *Require branches to be up to date before merging*. The dispatched
+   workflow reports them on the PR head SHA, so GitHub evaluates them normally.
 
    ```nix
-   { context = "anastome"; integration_id = <app id>; }
+   required_status_checks = [
+     { context = "check"; }
+   ];
    ```
 
 ## Usage
@@ -77,8 +80,9 @@ it automatically. Otherwise, comment on the PR:
 | `@anastome run` | those roles, or the PR author | run CI now, without queueing |
 | `@anastome run --rebase` | those roles, or the PR author | rebase, push, then run CI |
 
-The `anastome` check is the merge gate: it turns green only after CI passed on a
-head that is rebased onto the tip and has no merge commits.
+anastome merges only a head it rebased onto the current tip, tested, and
+verified has no merge commits. It does not publish a separate gate check; your
+normal CI checks are the required status checks.
 
 ## Deployment
 

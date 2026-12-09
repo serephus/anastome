@@ -10,16 +10,11 @@ use tracing::{debug, info, warn};
 use crate::commands::{self, Command, Parsed};
 use crate::config::{CONFIG_PATH, RepoConfig, Role};
 use crate::git::{Git, RebaseOutcome};
-use crate::github::{
-    CheckRun, CheckRunSpec, CheckRunUpdate, Github, MergeOutcome, PullRequest, decode_content,
-};
+use crate::github::{CheckRun, Github, MergeOutcome, PullRequest, decode_content};
 use crate::policy::PrSnapshot;
 use crate::storage::{PrRecord, RepoRecord, State, Storage, WatchRecord};
 
 pub const TICK: Duration = Duration::from_secs(45);
-
-/// The required check run the App publishes on the tested head.
-pub const CHECK_NAME: &str = "anastome";
 
 #[derive(Debug, Clone)]
 pub struct RepoSpec {
@@ -409,8 +404,6 @@ async fn reconcile_pull(
         state: State::Candidate.as_u8(),
         base_oid: None,
         tested_sha: None,
-        check_run_id: None,
-        check_run_sha: None,
         run_id: None,
         patch_id: patch.clone(),
         enqueued_by: None,
@@ -475,19 +468,6 @@ async fn reconcile_pull(
 
     if !same_repo || pull.draft {
         let state_now = record.state()?;
-        if state_now.is_active()
-            && let Err(err) = complete_check_run(
-                state,
-                spec,
-                &record,
-                "cancelled",
-                "anastome: PR is a draft",
-                "The PR was converted to a draft.",
-            )
-            .await
-        {
-            warn!(pr = pull.number, error = %err, "cannot cancel check run");
-        }
         if state_now != State::Candidate {
             state
                 .storage
@@ -598,116 +578,6 @@ async fn report_user_run(
     Ok(())
 }
 
-async fn ensure_check_run(
-    state: &Arc<AppState>,
-    spec: &RepoSpec,
-    number: u64,
-    pr: &PrRecord,
-    summary: &str,
-) -> Result<()> {
-    let Some(sha) = pr.tested_sha.as_deref() else {
-        return Ok(());
-    };
-    let title = "anastome is testing this head";
-    if let (Some(id), Some(existing)) = (pr.check_run_id, pr.check_run_sha.as_deref())
-        && existing == sha
-    {
-        state
-            .github
-            .update_check_run(
-                spec.installation_id,
-                &CheckRunUpdate {
-                    owner: &spec.owner,
-                    repo: &spec.name,
-                    id,
-                    status: "in_progress",
-                    conclusion: None,
-                    title,
-                    summary,
-                },
-            )
-            .await
-            .context("reset check run")?;
-        return Ok(());
-    }
-    let id = state
-        .github
-        .create_check_run(
-            spec.installation_id,
-            &CheckRunSpec {
-                owner: &spec.owner,
-                repo: &spec.name,
-                name: CHECK_NAME,
-                head_sha: sha,
-                title,
-                summary,
-            },
-        )
-        .await
-        .context("create check run")?;
-    state
-        .storage
-        .set_check_run(spec.repo_id, number, id, sha, now())?;
-    Ok(())
-}
-
-async fn complete_check_run(
-    state: &Arc<AppState>,
-    spec: &RepoSpec,
-    pr: &PrRecord,
-    conclusion: &str,
-    title: &str,
-    summary: &str,
-) -> Result<()> {
-    let (Some(id), Some(sha)) = (pr.check_run_id, pr.check_run_sha.as_deref()) else {
-        return Ok(());
-    };
-    if pr.tested_sha.as_deref() != Some(sha) {
-        return Ok(());
-    }
-    state
-        .github
-        .update_check_run(
-            spec.installation_id,
-            &CheckRunUpdate {
-                owner: &spec.owner,
-                repo: &spec.name,
-                id,
-                status: "completed",
-                conclusion: Some(conclusion),
-                title,
-                summary,
-            },
-        )
-        .await
-        .context("complete check run")?;
-    Ok(())
-}
-
-async fn fail_check(
-    state: &Arc<AppState>,
-    spec: &RepoSpec,
-    number: u64,
-    conclusion: &str,
-    reason: &str,
-) {
-    let Ok(Some(pr)) = state.storage.get_pr(spec.repo_id, number) else {
-        return;
-    };
-    if let Err(err) = complete_check_run(
-        state,
-        spec,
-        &pr,
-        conclusion,
-        "anastome: attempt ended",
-        reason,
-    )
-    .await
-    {
-        warn!(pr = number, error = %err, "cannot complete check run");
-    }
-}
-
 fn queue_depth(state: &AppState, spec: &RepoSpec, base: &str) -> Result<usize> {
     Ok(state
         .storage
@@ -815,20 +685,8 @@ async fn step(
     let now = now();
     match pr.state()? {
         State::Rebasing | State::Dispatching => {
-            let Some(tested) = pr.tested_sha.clone() else {
+            if pr.tested_sha.is_none() {
                 fail(state, spec, number, "attempt without tested_sha").await;
-                return Ok(());
-            };
-            let base_oid = pr.base_oid.clone().unwrap_or_default();
-            let summary = format!("Base tip `{base_oid}`; testing `{tested}`.");
-            if let Err(err) = ensure_check_run(state, spec, number, &pr, &summary).await {
-                fail(
-                    state,
-                    spec,
-                    number,
-                    &format!("cannot publish check run: {err}"),
-                )
-                .await;
                 return Ok(());
             }
             let mut run_id = None;
@@ -916,22 +774,6 @@ async fn step(
             }
             if !state.git.is_linear(&mirror, &base_oid, &tested).await? {
                 return requeue(state, spec, config, number, "head is not linear").await;
-            }
-
-            let summary = format!(
-                "Required checks passed. Head `{tested}` is on base tip `{base_oid}` and the feature branch has no merge commits."
-            );
-            if let Err(err) =
-                complete_check_run(state, spec, &pr, "success", "Ready to merge", &summary).await
-            {
-                fail(
-                    state,
-                    spec,
-                    number,
-                    &format!("cannot publish check run: {err}"),
-                )
-                .await;
-                return Ok(());
             }
 
             match state
@@ -1035,11 +877,6 @@ async fn requeue(
         .storage
         .get_pr(spec.repo_id, number)?
         .context("PR disappeared")?;
-    if let Err(err) =
-        complete_check_run(state, spec, &pr, "cancelled", "anastome: retesting", reason).await
-    {
-        warn!(pr = number, error = %err, "cannot cancel check run");
-    }
     if pr.attempts + 1 >= config.limits.max_attempts {
         fail(
             state,
@@ -1126,7 +963,6 @@ async fn fail_with_detail(
         Some(reason),
         now(),
     );
-    fail_check(state, spec, number, "failure", reason).await;
     let mut body = format!("anastome: {reason}");
     if let Some(detail) = detail {
         body.push_str("\n\n");

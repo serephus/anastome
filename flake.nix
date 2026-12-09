@@ -109,10 +109,9 @@
                   do_not_enforce_on_create = true;
                   strict_required_status_checks_policy = true;
                   required_status_checks = [
-                    {
-                      context = "anastome";
-                      integration_id = 6070591;
-                    }
+                    { context = "ubuntu-latest-x86_64-unknown-linux-gnu-stable"; }
+                    { context = "ubuntu-latest-x86_64-unknown-linux-gnu-nightly"; }
+                    { context = "Nix Build"; }
                   ];
                 };
               }

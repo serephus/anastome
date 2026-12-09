@@ -24,7 +24,7 @@ GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App*
 | Pull requests | Read and write |
 | Issues | Read and write |
 | Actions | Read and write |
-| Checks | Read and write |
+| Checks | Read |
 | Metadata | Read |
 
 - **Subscribe to events:** `pull_request`, `pull_request_review` is *not* used;
@@ -119,7 +119,8 @@ ci:
 ```
 
 Change the CI workflow to be dispatchable and remove the `pull_request`
-trigger, or CI will run before the PR is queued:
+trigger. Otherwise its checks can satisfy the ruleset and permit a manual merge
+before the PR is queued:
 
 ```yaml
 on:
@@ -173,24 +174,25 @@ itself binds `127.0.0.1:8080`.
 
 ## 4. Repository ruleset
 
-- Require the `anastome` check, pinned to the App:
-  `{ context = "anastome"; integration_id = <app id>; }`.
+- Require the contexts listed in `ci.required_checks` — your normal CI checks.
   - Enable *Require branches to be up to date before merging*
-    (`strict_required_status_checks_policy`).
-  - `integration_id` is the App ID (`appId`), not the installation ID. Without
-    it, any app or workflow that reports a check with that name would satisfy
-    the rule.
-  - The bot publishes this check as `success` only after the dispatched checks
-    pass on a head that is on the base tip and whose feature branch has no
-    merge commits. A manual merge of an untested head is therefore blocked.
+    (`strict_required_status_checks_policy`). A base update does not rerun a
+    check on an unchanged head; this rule makes GitHub refuse the merge until
+    the head is updated (and therefore freshly tested).
 - Keep `deletion` and `non_fast_forward`.
 - **Do not add a bypass actor** for the App. It merges with satisfied rules.
 - Remove `Mergify Merge Protections` and any Mergify bypass actor.
 - Do not add a GitHub review requirement; enqueueing is the approval.
 
-The App needs **Checks: write** for the gate. Changing an existing App's
-permissions is UI-only; after adding it, approve the permission change on the
-installation.
+anastome does not publish its own required check. It re-fetches the base tip
+and verifies linearity immediately before its own merge, so its merges satisfy
+the invariant. A maintainer can still merge manually once the required checks
+are green; keep the queue as the only merge path and rely on
+`examples/audit.example.yml` to catch a manual merge that violated the shape.
+
+The App needs **Checks: read** (to watch the dispatched checks). Changing an
+existing App's permissions is UI-only; after changing it, approve the
+permission change on the installation.
 
 ## 5. Smoke test
 

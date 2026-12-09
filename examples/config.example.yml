@@ -34,7 +34,8 @@ ci:
     - dev.yml
   # Contexts that must succeed on the tested head SHA. They must be reported on
   # the head, so they must come from a dispatched workflow (a pull_request
-  # workflow reports on refs/pull/N/merge instead).
+  # workflow reports on refs/pull/N/merge instead). These are also the required
+  # status checks in the default-branch ruleset (with strict up-to-date on).
   #
   # These are the job names in dev.yml: two from the build matrix, one from
   # nix-build.

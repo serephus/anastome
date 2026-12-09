@@ -12,7 +12,7 @@ stored as `u8`, timestamps as Unix seconds (`i64`).
 use redb::{Database, TableDefinition};
 use redb_derive::{Key, Value};
 
-const FORMAT_VERSION: u64 = 1;
+const FORMAT_VERSION: u64 = 2;
 
 const META:     TableDefinition<&str, u64>               = TableDefinition::new("meta");
 const REPOS:    TableDefinition<u64, RepoRecord>         = TableDefinition::new("repos");
@@ -74,8 +74,6 @@ struct PrRecord {
     state: u8,                      // State enum
     base_oid: Option<String>,       // base tip of the current attempt
     tested_sha: Option<String>,     // exact commit CI must report on (I3)
-    check_run_id: Option<u64>,      // the `anastome` gate run
-    check_run_sha: Option<String>,  // its head
     run_id: Option<u64>,            // queue attempt run
     patch_id: String,               // current diff identity
     enqueued_by: Option<String>,    // None = auto-enqueued

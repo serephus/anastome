@@ -104,30 +104,6 @@ pub struct CheckRuns {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct CreatedCheckRun {
-    pub id: u64,
-}
-
-pub struct CheckRunSpec<'a> {
-    pub owner: &'a str,
-    pub repo: &'a str,
-    pub name: &'a str,
-    pub head_sha: &'a str,
-    pub title: &'a str,
-    pub summary: &'a str,
-}
-
-pub struct CheckRunUpdate<'a> {
-    pub owner: &'a str,
-    pub repo: &'a str,
-    pub id: u64,
-    pub status: &'a str,
-    pub conclusion: Option<&'a str>,
-    pub title: &'a str,
-    pub summary: &'a str,
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct WorkflowRun {
     pub id: u64,
     pub head_sha: String,
@@ -461,49 +437,6 @@ impl Github {
             )
             .await?;
         Ok(checks.check_runs)
-    }
-
-    pub async fn create_check_run(
-        &self,
-        installation_id: u64,
-        run: &CheckRunSpec<'_>,
-    ) -> Result<u64> {
-        let client = self.client(installation_id).await?;
-        let body = serde_json::json!({
-            "name": run.name,
-            "head_sha": run.head_sha,
-            "status": "in_progress",
-            "output": { "title": run.title, "summary": run.summary },
-        });
-        let created: CreatedCheckRun = client
-            .post(
-                format!("/repos/{}/{}/check-runs", run.owner, run.repo),
-                Some(&body),
-            )
-            .await?;
-        Ok(created.id)
-    }
-
-    pub async fn update_check_run(
-        &self,
-        installation_id: u64,
-        run: &CheckRunUpdate<'_>,
-    ) -> Result<()> {
-        let client = self.client(installation_id).await?;
-        let mut body = serde_json::json!({
-            "status": run.status,
-            "output": { "title": run.title, "summary": run.summary },
-        });
-        if let Some(conclusion) = run.conclusion {
-            body["conclusion"] = serde_json::Value::String(conclusion.to_owned());
-        }
-        let _: serde_json::Value = client
-            .patch(
-                format!("/repos/{}/{}/check-runs/{}", run.owner, run.repo, run.id),
-                Some(&body),
-            )
-            .await?;
-        Ok(())
     }
 
     pub async fn merge(

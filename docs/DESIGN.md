@@ -255,12 +255,6 @@ rev-list --min-parents=2 --count base_tip..tested_sha == 0
 If the base moved, do not merge: restart the attempt, bounded by
 `limits.max_attempts`.
 
-Before merging, the bot completes the `anastome` check run on `tested_sha` with
-`success` (it was `in_progress` while testing). The repository ruleset requires
-that context, so GitHub itself refuses a manual merge of a head the bot did not
-attest. A failed or requeued attempt completes the check as `failure`/`cancelled`
-instead.
-
 ```
 PUT /repos/{o}/{r}/pulls/{number}/merge
 { "merge_method": "merge", "sha": "<tested_sha>" }
@@ -388,6 +382,10 @@ At dispatch time, `404`/`422` produces a comment naming the likely fix
 > a context cannot satisfy `ci.required_checks`. Required checks must come from
 > a dispatched workflow (or another producer that reports on the head SHA).
 
+Because the same contexts are required in the ruleset, remove the
+`pull_request` trigger. If it remains, its merge-ref checks can satisfy the
+ruleset and permit a manual merge before the queue dispatches.
+
 Existing conditions after the trigger change:
 
 | Existing condition | After `workflow_dispatch` |
@@ -411,19 +409,27 @@ result to wait for.
 
 In the repository ruleset:
 
-- Keep `strict_required_status_checks_policy = true`.
-- Require the `anastome` check, pinned to the App:
-  `{ context = "anastome"; integration_id = <app id>; }`. The `integration_id`
-  is the App ID; without it, any check with that name would satisfy the rule.
+- Require the contexts in `ci.required_checks` — the user's normal CI checks.
+  The dispatched workflow reports them on the tested head SHA, so GitHub
+  associates them with the PR.
+- Keep `strict_required_status_checks_policy = true`. GitHub does not rerun a
+  check when the base moves; strict up-to-date makes it refuse the merge until
+  the head is updated, which forces a fresh test.
 - **Remove** `Mergify Merge Protections` and its bypass actor.
 - Keep `deletion` and `non_fast_forward`.
-- Do **not** add a `pull_request` review rule; there are no GitHub approvals in
-  this design.
+- A `pull_request` rule that blocks direct pushes is fine; do **not** require
+  approvals, because there are none in this design.
 
-The `anastome` check is published as `success` only after the dispatched checks
-pass on a head that is on the base tip and whose feature branch has no merge
-commits. Because the ruleset requires that context, GitHub — not just the bot —
-refuses a stale, untested, or non-linear head. No bypass actor is involved.
+The bot re-fetches the base tip, checks that `tested_sha` is based exactly on it
+and contains no merge commits, and merges with `sha = tested_sha`. Its own
+merges therefore satisfy I4 and I5 without a separate gate check.
+
+Without a gate check, GitHub does not enforce that every merge went through the
+queue: once the required checks are green on a head, a maintainer can merge that
+head manually. If it was never rebased (for example a manual `workflow_dispatch`
+on a branch that merged the base), the resulting history can violate I4. The
+post-merge audit is the tripwire for that case; keep the queue as the only merge
+path if the shape must be guaranteed.
 
 An independent `push: main` workflow (`examples/audit.example.yml`) re-checks I5,
 so a violation is visible even if the bot is down. It is not a required check
@@ -490,7 +496,7 @@ valid config is left alone.
 | `pull_requests: write` | read PRs, merge, labels, comments |
 | `issues: write` | PR comments (commands) |
 | `actions: write` | `workflow_dispatch`, read runs |
-| `checks: write` | read check runs and publish the `anastome` gate |
+| `checks: read` | read check runs on the tested head |
 | `metadata: read` | mandatory; also the collaborator-permission endpoint |
 
 Events: `pull_request`, `workflow_run`, `check_run`, `push`, `issue_comment`,
@@ -673,7 +679,8 @@ systemd unit, and optionally an nginx vhost. Secrets are `LoadCredential`s.
 3. Cutover with `auto_authors: [serephus, dependabot[bot]]`; use
    `@anastome enqueue` for everything else.
 4. Delete `.github/mergify.yml`; update `modules/nixit.nix` (drop Merge
-   Protections and the bypass actor); keep the check name.
+   Protections and the bypass actor); keep the CI check names as the required
+   contexts.
 5. Rollback: stop the service, re-enable Mergify.
 
 ## 21. Open questions
