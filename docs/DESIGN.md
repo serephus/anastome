@@ -569,13 +569,14 @@ valid config is left alone.
 | `metadata: read` | mandatory; also the collaborator-permission endpoint |
 
 Events: `pull_request`, `workflow_run`, `check_run`, `push`, `issue_comment`,
-`installation_repositories`.
+`installation`, `installation_repositories`.
 
 Installing the App on a repository is the grant; a valid
 `.github/anastome.yml` is the per-repo opt-in. There is no repository list in
 the service configuration: the bot discovers installations/repositories at
-startup and on installation events, and a repository without a config is left
-alone.
+startup, on installation events, and as an hourly fallback. Discovery is not
+part of the 45 s reconcile; listing every installation on every webhook burns
+the installation rate limit. A repository without a config is left alone.
 
 Webhook `POST /webhook`: HMAC-SHA256 over the raw body, constant-time compare,
 dedupe on `X-GitHub-Delivery`, 25 MB body limit. The App is **not** a bypass
@@ -643,7 +644,13 @@ A repository that is deleted and recreated, or an App installation that
 changes, is adopted from the webhook payload (`repository.id`,
 `installation.id`). Storage is keyed by repo id, so a recreation starts a fresh
 record and the old one is orphaned. A repository that is missing at startup no
-longer stops the process; it is resolved again on each tick.
+longer stops the process; it is resolved on an installation webhook or the next
+hourly discovery pass.
+
+A GitHub rate-limit rejection (`403`/`429` with a rate-limit message) pauses
+discovery and reconciliation until the advertised reset. Without this, every
+webhook and tick retries immediately, fills the log, and keeps the quota
+exhausted.
 
 ## 16. Security
 
