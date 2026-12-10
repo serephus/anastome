@@ -76,6 +76,7 @@ it automatically. Otherwise, comment on the PR:
 | `@anastome enqueue` | admin, maintain, or write | queue the PR for landing |
 | `@anastome run` | those roles, or the PR author | run CI now, without queueing |
 | `@anastome run --rebase` | those roles, or the PR author | rebase, push, then run CI |
+| `@anastome status` | any collaborator, or the PR author | report this PR's queue state |
 
 The `anastome` check is the merge gate: it turns green only after CI passed on a
 head that is rebased onto the tip and has no merge commits.
