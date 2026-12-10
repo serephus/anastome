@@ -88,6 +88,11 @@ pub struct Content {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct CheckApp {
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CheckRun {
     pub name: String,
     pub status: String,
@@ -95,6 +100,10 @@ pub struct CheckRun {
     pub head_sha: String,
     #[serde(default)]
     pub html_url: Option<String>,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+    #[serde(default)]
+    pub app: Option<CheckApp>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +122,8 @@ pub struct CheckRunSpec<'a> {
     pub repo: &'a str,
     pub name: &'a str,
     pub head_sha: &'a str,
+    pub status: &'a str,
+    pub details_url: Option<&'a str>,
     pub title: &'a str,
     pub summary: &'a str,
 }
@@ -123,6 +134,7 @@ pub struct CheckRunUpdate<'a> {
     pub id: u64,
     pub status: &'a str,
     pub conclusion: Option<&'a str>,
+    pub details_url: Option<&'a str>,
     pub title: &'a str,
     pub summary: &'a str,
 }
@@ -465,16 +477,26 @@ impl Github {
         sha: &str,
     ) -> Result<Vec<CheckRun>> {
         let client = self.client(installation_id).await?;
-        let mut params = HashMap::new();
-        params.insert("per_page", "100".to_owned());
-        let checks: CheckRuns = client
-            .get(
-                format!("/repos/{owner}/{repo}/commits/{sha}/check-runs"),
-                Some(&params),
-            )
-            .await
-            .with_context(|| format!("list check runs for {sha} in {owner}/{repo}"))?;
-        Ok(checks.check_runs)
+        let mut out = Vec::new();
+        for page in 1..=10u32 {
+            let mut params = HashMap::new();
+            params.insert("per_page", "100".to_owned());
+            params.insert("page", page.to_string());
+            let checks: CheckRuns = client
+                .get(
+                    format!("/repos/{owner}/{repo}/commits/{sha}/check-runs"),
+                    Some(&params),
+                )
+                .await
+                .with_context(|| format!("list check runs for {sha} in {owner}/{repo}"))?;
+            let count = checks.check_runs.len();
+            let total = checks.total_count as usize;
+            out.extend(checks.check_runs);
+            if count < 100 || out.len() >= total {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub async fn create_check_run(
@@ -483,15 +505,18 @@ impl Github {
         run: &CheckRunSpec<'_>,
     ) -> Result<u64> {
         let client = self.client(installation_id).await?;
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "name": run.name,
             "head_sha": run.head_sha,
-            "status": "in_progress",
+            "status": run.status,
             "output": {
                 "title": redact_secrets(run.title),
                 "summary": redact_secrets(run.summary),
             },
         });
+        if let Some(details_url) = run.details_url {
+            body["details_url"] = serde_json::Value::String(details_url.to_owned());
+        }
         let created: CreatedCheckRun = client
             .post(
                 format!("/repos/{}/{}/check-runs", run.owner, run.repo),
@@ -522,6 +547,9 @@ impl Github {
         });
         if let Some(conclusion) = run.conclusion {
             body["conclusion"] = serde_json::Value::String(conclusion.to_owned());
+        }
+        if let Some(details_url) = run.details_url {
+            body["details_url"] = serde_json::Value::String(details_url.to_owned());
         }
         let _: serde_json::Value = client
             .patch(

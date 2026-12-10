@@ -15,7 +15,7 @@ use crate::github::{
 };
 use crate::github::{error_chain, error_status, redact_secrets};
 use crate::policy::PrSnapshot;
-use crate::storage::{PrRecord, RepoRecord, State, Storage, WatchRecord};
+use crate::storage::{MirrorRecord, PrRecord, RepoRecord, State, Storage, WatchRecord};
 
 pub const TICK: Duration = Duration::from_secs(45);
 
@@ -34,6 +34,15 @@ pub struct RepoSpec {
 impl RepoSpec {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
+    }
+}
+
+impl AppState {
+    /// The App's slug, as it appears in check run `app.slug`.
+    fn app_slug(&self) -> &str {
+        self.bot_login
+            .strip_suffix("[bot]")
+            .unwrap_or(&self.bot_login)
     }
 }
 
@@ -621,6 +630,7 @@ async fn report_user_run(
             Vec::new()
         }
     };
+    let checks = external_checks(state.app_slug(), &checks);
     let all_done = config.ci.required_checks.iter().all(|name| {
         checks
             .iter()
@@ -695,6 +705,7 @@ async fn ensure_check_run(
                     id,
                     status: "in_progress",
                     conclusion: None,
+                    details_url: None,
                     title,
                     summary,
                 },
@@ -712,6 +723,8 @@ async fn ensure_check_run(
                 repo: &spec.name,
                 name: CHECK_NAME,
                 head_sha: sha,
+                status: "in_progress",
+                details_url: None,
                 title,
                 summary,
             },
@@ -724,11 +737,14 @@ async fn ensure_check_run(
     Ok(())
 }
 
-async fn complete_check_run(
+#[allow(clippy::too_many_arguments)]
+async fn publish_check_run(
     state: &Arc<AppState>,
     spec: &RepoSpec,
     pr: &PrRecord,
-    conclusion: &str,
+    status: &str,
+    conclusion: Option<&str>,
+    details_url: Option<&str>,
     title: &str,
     summary: &str,
 ) -> Result<()> {
@@ -746,15 +762,404 @@ async fn complete_check_run(
                 owner: &spec.owner,
                 repo: &spec.name,
                 id,
-                status: "completed",
-                conclusion: Some(conclusion),
+                status,
+                conclusion,
+                details_url,
                 title,
                 summary,
             },
         )
         .await
-        .context("complete check run")?;
+        .context("publish check run")?;
     Ok(())
+}
+
+async fn complete_check_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    pr: &PrRecord,
+    conclusion: &str,
+    title: &str,
+    summary: &str,
+) -> Result<()> {
+    publish_check_run(
+        state,
+        spec,
+        pr,
+        "completed",
+        Some(conclusion),
+        None,
+        title,
+        summary,
+    )
+    .await
+}
+
+/// Refresh the in-progress gate check, e.g. to attach the dispatched run link.
+async fn refresh_check_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    pr: &PrRecord,
+    details_url: Option<&str>,
+    title: &str,
+    summary: &str,
+) -> Result<()> {
+    publish_check_run(
+        state,
+        spec,
+        pr,
+        "in_progress",
+        None,
+        details_url,
+        title,
+        summary,
+    )
+    .await
+}
+
+/// Check runs published by this App (the gate itself and the job mirrors).
+fn is_own_check(app_slug: &str, check: &CheckRun) -> bool {
+    check.app.as_ref().is_some_and(|app| app.slug == app_slug)
+}
+
+/// The checks GitHub actually reported for the tested head, without anastome's
+/// own gate and mirror check runs. Only these are used for gating and summaries.
+fn external_checks(app_slug: &str, checks: &[CheckRun]) -> Vec<CheckRun> {
+    checks
+        .iter()
+        .filter(|check| !is_own_check(app_slug, check))
+        .cloned()
+        .collect()
+}
+
+/// Pick the most relevant check when several runs share a name (e.g. a stale
+/// completed attempt and the current, still-running one).
+fn prefer_check(current: &CheckRun, candidate: &CheckRun) -> bool {
+    fn rank(status: &str) -> u8 {
+        match status {
+            "in_progress" => 3,
+            "queued" | "pending" | "waiting" | "requested" => 2,
+            _ => 1,
+        }
+    }
+    rank(&candidate.status) > rank(&current.status)
+        || (rank(&candidate.status) == rank(&current.status)
+            && candidate.completed_at > current.completed_at)
+}
+
+fn mirror_title(name: &str) -> String {
+    format!("CI check `{name}`")
+}
+
+/// Only GitHub Actions may publish `waiting`, `pending`, or `requested`; map
+/// those to a status a regular App is allowed to set.
+fn mirror_status(status: &str) -> &str {
+    match status {
+        "queued" => "queued",
+        _ => "in_progress",
+    }
+}
+
+fn mirror_summary(name: &str, check: &CheckRun, details_url: Option<&str>) -> String {
+    let status = if check.status == "completed" {
+        check.conclusion.as_deref().unwrap_or("completed")
+    } else {
+        &check.status
+    };
+    let mut summary = format!(
+        "anastome mirrors the check `{name}` ({status}) here so it appears in the pull \
+         request's checks. The check's own details are the source of truth."
+    );
+    if let Some(url) = details_url {
+        summary.push_str("\n\n");
+        summary.push_str(url);
+    }
+    summary
+}
+
+async fn create_mirror(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    sha: &str,
+    name: &str,
+    check: &CheckRun,
+) -> Result<u64> {
+    // A first sighting can already be completed (fast jobs). Create it as
+    // in_progress and immediately publish the conclusion, because the Checks
+    // API only accepts a conclusion together with status=completed.
+    let status = if check.status == "completed" {
+        "in_progress"
+    } else {
+        mirror_status(&check.status)
+    };
+    let title = mirror_title(name);
+    let summary = mirror_summary(name, check, check.html_url.as_deref());
+    let id = state
+        .github
+        .create_check_run(
+            spec.installation_id,
+            &CheckRunSpec {
+                owner: &spec.owner,
+                repo: &spec.name,
+                name,
+                head_sha: sha,
+                status,
+                details_url: check.html_url.as_deref(),
+                title: &title,
+                summary: &summary,
+            },
+        )
+        .await
+        .context("create mirror check run")?;
+    if check.status == "completed" {
+        let record = MirrorRecord {
+            id,
+            sha: sha.to_owned(),
+            status: check.status.clone(),
+            conclusion: check.conclusion.clone(),
+            details_url: check.html_url.clone(),
+        };
+        update_mirror(state, spec, &record, name, check).await?;
+    }
+    Ok(id)
+}
+
+async fn update_mirror(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    record: &MirrorRecord,
+    name: &str,
+    check: &CheckRun,
+) -> Result<()> {
+    let status = if record.status == "completed" {
+        "completed"
+    } else {
+        mirror_status(&record.status)
+    };
+    let conclusion = if status == "completed" {
+        Some(record.conclusion.as_deref().unwrap_or("neutral"))
+    } else {
+        None
+    };
+    let title = mirror_title(name);
+    let summary = mirror_summary(name, check, record.details_url.as_deref());
+    state
+        .github
+        .update_check_run(
+            spec.installation_id,
+            &CheckRunUpdate {
+                owner: &spec.owner,
+                repo: &spec.name,
+                id: record.id,
+                status,
+                conclusion,
+                details_url: record.details_url.as_deref(),
+                title: &title,
+                summary: &summary,
+            },
+        )
+        .await
+        .context("update mirror check run")
+}
+
+/// Finish a mirror that belongs to an older tested head so it does not stay
+/// "in progress" forever.
+async fn retire_mirror(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    name: &str,
+    record: &MirrorRecord,
+) {
+    if record.status == "completed" {
+        return;
+    }
+    let title = "anastome: mirror retired";
+    let summary = "The tested head changed before this check finished.";
+    if let Err(err) = state
+        .github
+        .update_check_run(
+            spec.installation_id,
+            &CheckRunUpdate {
+                owner: &spec.owner,
+                repo: &spec.name,
+                id: record.id,
+                status: "completed",
+                conclusion: Some("cancelled"),
+                details_url: record.details_url.as_deref(),
+                title,
+                summary,
+            },
+        )
+        .await
+    {
+        warn!(
+            repo = %spec.full_name(),
+            installation = spec.installation_id,
+            pr = number,
+            check = name,
+            error = %error_chain(&err),
+            "cannot retire mirror check run"
+        );
+    }
+}
+
+/// Publish a check run per reported check on the tested head.
+///
+/// GitHub excludes job checks produced by `workflow_dispatch` from a pull
+/// request's checks section, so users cannot see or click them. Check runs
+/// created by the App do appear there. Mirroring the check names, statuses and
+/// details URLs gives the PR the same list it would show after a push.
+async fn sync_mirrors(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    pr: &PrRecord,
+    checks: &[CheckRun],
+) {
+    let Some(sha) = pr.tested_sha.as_deref() else {
+        return;
+    };
+    let external = external_checks(state.app_slug(), checks);
+
+    // One mirror per name: prefer the run that is still in progress over a
+    // stale completed one from an earlier attempt on the same head.
+    let mut latest: HashMap<&str, &CheckRun> = HashMap::new();
+    for check in &external {
+        match latest.get(check.name.as_str()) {
+            Some(current) if prefer_check(current, check) => {}
+            _ => {
+                latest.insert(check.name.as_str(), check);
+            }
+        }
+    }
+
+    let stored: HashMap<String, MirrorRecord> =
+        match state.storage.list_mirrors(spec.repo_id, number) {
+            Ok(stored) => stored.into_iter().collect(),
+            Err(err) => {
+                warn!(
+                    repo = %spec.full_name(),
+                    installation = spec.installation_id,
+                    pr = number,
+                    error = %error_chain(&err),
+                    "cannot list mirror check runs"
+                );
+                return;
+            }
+        };
+
+    for (name, check) in &latest {
+        let name = *name;
+        let desired = MirrorRecord {
+            id: 0,
+            sha: sha.to_owned(),
+            status: check.status.clone(),
+            conclusion: check.conclusion.clone(),
+            details_url: check.html_url.clone(),
+        };
+        match stored.get(name) {
+            Some(record)
+                if record.sha == sha
+                    && record.status == desired.status
+                    && record.conclusion == desired.conclusion
+                    && record.details_url == desired.details_url => {}
+            Some(record) if record.sha == sha => {
+                let mut next = desired;
+                next.id = record.id;
+                match update_mirror(state, spec, &next, name, check).await {
+                    Ok(()) => {
+                        if let Err(err) =
+                            state.storage.put_mirror(spec.repo_id, number, name, &next)
+                        {
+                            warn!(
+                                repo = %spec.full_name(),
+                                pr = number,
+                                check = name,
+                                error = %error_chain(&err),
+                                "cannot store mirror check run"
+                            );
+                        }
+                    }
+                    Err(err) => warn!(
+                        repo = %spec.full_name(),
+                        installation = spec.installation_id,
+                        pr = number,
+                        check = name,
+                        error = %error_chain(&err),
+                        "cannot update mirror check run"
+                    ),
+                }
+            }
+            Some(record) => {
+                retire_mirror(state, spec, number, name, record).await;
+                match create_mirror(state, spec, sha, name, check).await {
+                    Ok(id) => {
+                        let mut next = desired;
+                        next.id = id;
+                        if let Err(err) =
+                            state.storage.put_mirror(spec.repo_id, number, name, &next)
+                        {
+                            warn!(
+                                repo = %spec.full_name(),
+                                pr = number,
+                                check = name,
+                                error = %error_chain(&err),
+                                "cannot store mirror check run"
+                            );
+                        }
+                    }
+                    Err(err) => warn!(
+                        repo = %spec.full_name(),
+                        installation = spec.installation_id,
+                        pr = number,
+                        check = name,
+                        error = %error_chain(&err),
+                        "cannot create mirror check run"
+                    ),
+                }
+            }
+            None => match create_mirror(state, spec, sha, name, check).await {
+                Ok(id) => {
+                    let mut next = desired;
+                    next.id = id;
+                    if let Err(err) = state.storage.put_mirror(spec.repo_id, number, name, &next) {
+                        warn!(
+                            repo = %spec.full_name(),
+                            pr = number,
+                            check = name,
+                            error = %error_chain(&err),
+                            "cannot store mirror check run"
+                        );
+                    }
+                }
+                Err(err) => warn!(
+                    repo = %spec.full_name(),
+                    installation = spec.installation_id,
+                    pr = number,
+                    check = name,
+                    error = %error_chain(&err),
+                    "cannot create mirror check run"
+                ),
+            },
+        }
+    }
+
+    // Names from a previous head that this head did not report at all.
+    for (name, record) in &stored {
+        if record.sha != sha && !latest.contains_key(name.as_str()) {
+            retire_mirror(state, spec, number, name, record).await;
+            if let Err(err) = state.storage.remove_mirror(spec.repo_id, number, name) {
+                warn!(
+                    repo = %spec.full_name(),
+                    pr = number,
+                    check = %name,
+                    error = %error_chain(&err),
+                    "cannot remove mirror check run"
+                );
+            }
+        }
+    }
 }
 
 async fn fail_check(
@@ -820,6 +1225,57 @@ fn void_enqueue(state: &AppState, spec: &RepoSpec, number: u64, now: i64) -> Res
     pr.enqueued_patch_id = None;
     pr.updated_at = now;
     state.storage.put_pr(spec.repo_id, number, &pr)
+}
+
+fn actions_run_url(spec: &RepoSpec, run_id: u64) -> String {
+    format!(
+        "https://github.com/{}/{}/actions/runs/{run_id}",
+        spec.owner, spec.name
+    )
+}
+
+/// Find the Actions run produced by the dispatch so the gate's Details button
+/// can link to it. `workflow_dispatch` sometimes returns no run id.
+async fn resolve_dispatched_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    pr: &PrRecord,
+    tested: &str,
+    run_id: Option<u64>,
+) -> (Option<u64>, Option<String>) {
+    if let Some(id) = run_id {
+        return (Some(id), Some(actions_run_url(spec, id)));
+    }
+    match state
+        .github
+        .latest_run_for(
+            spec.installation_id,
+            &spec.owner,
+            &spec.name,
+            &pr.head_ref,
+            tested,
+        )
+        .await
+    {
+        Ok(Some(run)) => {
+            let url = run
+                .html_url
+                .clone()
+                .unwrap_or_else(|| actions_run_url(spec, run.id));
+            (Some(run.id), Some(url))
+        }
+        Ok(None) => (None, None),
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                sha = tested,
+                error = %error_chain(&err),
+                "cannot resolve dispatched run"
+            );
+            (None, None)
+        }
+    }
 }
 
 async fn advance(
@@ -963,9 +1419,33 @@ async fn step(
                     }
                 }
             }
+            let (run_id, run_url) = resolve_dispatched_run(state, spec, &pr, &tested, run_id).await;
             state
                 .storage
                 .set_run(spec.repo_id, number, run_id, State::Testing, now)?;
+            if let Some(run_url) = run_url {
+                let refreshed = state
+                    .storage
+                    .get_pr(spec.repo_id, number)?
+                    .context("PR disappeared")?;
+                let title = "anastome: CI is running";
+                let summary = format!(
+                    "Dispatched {} on `{tested}`. Open the run for live logs and jobs.",
+                    config.ci.workflows.join(", ")
+                );
+                if let Err(err) =
+                    refresh_check_run(state, spec, &refreshed, Some(&run_url), title, &summary)
+                        .await
+                {
+                    warn!(
+                        repo = %spec.full_name(),
+                        installation = spec.installation_id,
+                        pr = number,
+                        error = %error_chain(&err),
+                        "cannot attach run link to check run"
+                    );
+                }
+            }
             Ok(())
         }
         State::Testing => {
@@ -977,6 +1457,8 @@ async fn step(
                 .github
                 .checks(spec.installation_id, &spec.owner, &spec.name, &tested)
                 .await?;
+            sync_mirrors(state, spec, number, &pr, &checks).await;
+            let checks = external_checks(state.app_slug(), &checks);
             let summary = format_check_summary(&checks, &config.ci.required_checks);
             if now - pr.updated_at > config.ci.timeout.as_secs() as i64 {
                 fail_with_detail(state, spec, number, "CI timed out", summary.as_deref()).await;
@@ -1118,6 +1600,7 @@ async fn step(
                             Vec::new()
                         }
                     };
+                    let checks = external_checks(state.app_slug(), &checks);
                     let mut body = format!("anastome: merged as {sha} (tested head {tested}).");
                     if let Some(summary) = format_check_summary(&checks, &config.ci.required_checks)
                     {
@@ -1828,6 +2311,8 @@ mod tests {
             conclusion: conclusion.map(str::to_owned),
             head_sha: "a".repeat(40),
             html_url: None,
+            completed_at: None,
+            app: None,
         }
     }
 
@@ -1845,6 +2330,54 @@ mod tests {
         assert!(summary.contains("`a`: success — https://example.test/a"));
         assert!(summary.contains("`b`: success"));
         assert!(summary.contains("Checks:"));
+    }
+
+    #[test]
+    fn ignores_own_check_runs() {
+        use crate::github::CheckApp;
+
+        let own = |mut check: CheckRun| {
+            check.app = Some(CheckApp {
+                slug: "anastome".into(),
+            });
+            check
+        };
+        let mut real = check("Nix Build", "in_progress", None);
+        real.app = Some(CheckApp {
+            slug: "github-actions".into(),
+        });
+        let external = external_checks(
+            "anastome",
+            &[
+                own(check("anastome", "in_progress", None)),
+                own(check("Nix Build", "completed", Some("success"))),
+                real,
+            ],
+        );
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].status, "in_progress");
+    }
+
+    #[test]
+    fn prefers_the_running_check_over_a_stale_completion() {
+        let stale = CheckRun {
+            completed_at: Some("2026-01-01T00:00:00Z".into()),
+            ..check("a", "completed", Some("failure"))
+        };
+        let running = check("a", "in_progress", None);
+        assert!(prefer_check(&stale, &running));
+        assert!(!prefer_check(&running, &stale));
+
+        let older = CheckRun {
+            completed_at: Some("2025-01-01T00:00:00Z".into()),
+            ..check("a", "completed", Some("failure"))
+        };
+        let newer = CheckRun {
+            completed_at: Some("2026-01-01T00:00:00Z".into()),
+            ..check("a", "completed", Some("success"))
+        };
+        assert!(prefer_check(&older, &newer));
+        assert!(!prefer_check(&newer, &older));
     }
 
     #[test]
