@@ -24,6 +24,12 @@ pub const TICK: Duration = Duration::from_secs(45);
 /// The required check run the App publishes on the tested head.
 pub const CHECK_NAME: &str = "anastome";
 
+const LABEL_QUEUE: &str = "queue";
+const LABEL_CHECKS: &str = "checks";
+const LABEL_FAILED: &str = "failed";
+const LABEL_MERGED: &str = "merged";
+const LABEL_SUFFIXES: [&str; 4] = [LABEL_QUEUE, LABEL_CHECKS, LABEL_FAILED, LABEL_MERGED];
+
 #[derive(Debug, Clone)]
 pub struct RepoSpec {
     pub repo_id: u64,
@@ -56,6 +62,8 @@ pub struct AppState {
     pub bot_login: String,
     pub repos: RwLock<Vec<RepoSpec>>,
     pub configs: RwLock<HashMap<u64, RepoConfig>>,
+    /// Repositories whose managed labels have already been created.
+    pub labels_ready: Mutex<HashSet<(u64, String)>>,
     pub lock: Mutex<()>,
 }
 
@@ -414,6 +422,27 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
 }
 
 async fn reconcile_pull(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    mirror: &std::path::Path,
+    base_oid: &str,
+    pull: &PullRequest,
+) -> Result<()> {
+    let result = reconcile_pull_state(state, spec, config, mirror, base_oid, pull).await;
+    // Labels are derived from the *persisted* state, so a partial failure above
+    // still converges on the next tick. Sync after the state changes, using the
+    // label list we already fetched with the PR.
+    if config.labels.enabled
+        && let Ok(Some(record)) = state.storage.get_pr(spec.repo_id, pull.number)
+        && let Ok(pr_state) = record.state()
+    {
+        sync_labels(state, spec, config, pull.number, &pull.labels(), pr_state).await;
+    }
+    result
+}
+
+async fn reconcile_pull_state(
     state: &Arc<AppState>,
     spec: &RepoSpec,
     config: &RepoConfig,
@@ -1660,6 +1689,7 @@ async fn step(
                         None,
                         now,
                     )?;
+                    mark_merged(state, spec, config, number).await;
                     // The merge commit is only on the remote until we fetch.
                     if let Err(err) = state.git.fetch(&mirror, &token).await {
                         warn!(
@@ -1836,6 +1866,241 @@ async fn comment_best_effort(state: &Arc<AppState>, spec: &RepoSpec, number: u64
             "cannot post comment"
         );
     }
+}
+
+fn label_name(prefix: &str, suffix: &str) -> String {
+    format!("{prefix}-{suffix}")
+}
+
+fn managed_labels(prefix: &str) -> [String; LABEL_SUFFIXES.len()] {
+    LABEL_SUFFIXES.map(|suffix| label_name(prefix, suffix))
+}
+
+/// The label set a PR should carry for its persisted state. Labels are additive
+/// phases: an active PR keeps `-queue` and gains `-checks` while CI runs.
+fn desired_labels(state: State, prefix: &str) -> Vec<String> {
+    match state {
+        State::Candidate | State::Excluded => Vec::new(),
+        State::Queued | State::Rebasing | State::Dispatching => {
+            vec![label_name(prefix, LABEL_QUEUE)]
+        }
+        State::Testing | State::Merging => vec![
+            label_name(prefix, LABEL_QUEUE),
+            label_name(prefix, LABEL_CHECKS),
+        ],
+        State::Failed => vec![label_name(prefix, LABEL_FAILED)],
+        State::Merged => vec![label_name(prefix, LABEL_MERGED)],
+    }
+}
+
+/// Compute the label diff. Only managed labels are ever removed; unrelated
+/// labels on the PR are never touched. GitHub compares label names
+/// case-insensitively.
+fn label_changes(
+    current: &[String],
+    desired: &[String],
+    managed: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let current: HashSet<String> = current.iter().map(|l| l.to_ascii_lowercase()).collect();
+    let desired_lower: HashSet<String> = desired.iter().map(|l| l.to_ascii_lowercase()).collect();
+    let adds = desired
+        .iter()
+        .filter(|label| !current.contains(&label.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let removes = managed
+        .iter()
+        .filter(|label| {
+            current.contains(&label.to_ascii_lowercase())
+                && !desired_lower.contains(&label.to_ascii_lowercase())
+        })
+        .cloned()
+        .collect();
+    (adds, removes)
+}
+
+fn label_meta(suffix: &str) -> (&'static str, &'static str) {
+    match suffix {
+        LABEL_QUEUE => ("1d76db", "In the anastome merge queue."),
+        LABEL_CHECKS => ("fbca04", "anastome is testing this PR."),
+        LABEL_FAILED => ("d73a4a", "anastome evicted this PR; it needs attention."),
+        _ => ("6f42c1", "Merged by anastome."),
+    }
+}
+
+/// Create the managed labels lazily, once per repository and prefix.
+async fn ensure_labels(state: &Arc<AppState>, spec: &RepoSpec, prefix: &str) {
+    let key = (spec.repo_id, prefix.to_owned());
+    if state.labels_ready.lock().await.contains(&key) {
+        return;
+    }
+    let mut ready = true;
+    for suffix in LABEL_SUFFIXES {
+        let name = label_name(prefix, suffix);
+        let (color, description) = label_meta(suffix);
+        if let Err(err) = state
+            .github
+            .ensure_label(
+                spec.installation_id,
+                &spec.owner,
+                &spec.name,
+                &name,
+                color,
+                description,
+            )
+            .await
+        {
+            warn!(
+                repo = %spec.full_name(),
+                label = %name,
+                error = %error_chain(&err),
+                "cannot create label"
+            );
+            ready = false;
+        }
+    }
+    if ready {
+        state.labels_ready.lock().await.insert(key);
+    }
+}
+
+async fn apply_labels(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    number: u64,
+    adds: &[String],
+    removes: &[String],
+) {
+    if !config.labels.enabled || (adds.is_empty() && removes.is_empty()) {
+        return;
+    }
+    if !adds.is_empty() {
+        ensure_labels(state, spec, &config.labels.prefix).await;
+        if let Err(err) = state
+            .github
+            .add_labels(spec.installation_id, &spec.owner, &spec.name, number, adds)
+            .await
+        {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                labels = %adds.join(", "),
+                error = %error_chain(&err),
+                "cannot add labels"
+            );
+            // 422 usually means a label was deleted between creation and use;
+            // forget the cache so the next reconcile recreates it.
+            if error_status(&err) == Some(422) {
+                state
+                    .labels_ready
+                    .lock()
+                    .await
+                    .remove(&(spec.repo_id, config.labels.prefix.clone()));
+            }
+        }
+    }
+    for label in removes {
+        if let Err(err) = state
+            .github
+            .remove_label(spec.installation_id, &spec.owner, &spec.name, number, label)
+            .await
+        {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                label = %label,
+                error = %error_chain(&err),
+                "cannot remove label"
+            );
+        }
+    }
+}
+
+async fn sync_labels(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    number: u64,
+    current: &[String],
+    pr_state: State,
+) {
+    if !config.labels.enabled {
+        return;
+    }
+    let desired = desired_labels(pr_state, &config.labels.prefix);
+    let managed = managed_labels(&config.labels.prefix);
+    let (adds, removes) = label_changes(current, &desired, &managed);
+    apply_labels(state, spec, config, number, &adds, &removes).await;
+}
+
+/// A merged PR leaves the open set, so the merge path (not `reconcile_pull`)
+/// applies its terminal label.
+async fn mark_merged(state: &Arc<AppState>, spec: &RepoSpec, config: &RepoConfig, number: u64) {
+    let merged = label_name(&config.labels.prefix, LABEL_MERGED);
+    let removes: Vec<String> = managed_labels(&config.labels.prefix)
+        .into_iter()
+        .filter(|label| label != &merged)
+        .collect();
+    apply_labels(
+        state,
+        spec,
+        config,
+        number,
+        std::slice::from_ref(&merged),
+        &removes,
+    )
+    .await;
+}
+
+/// Strip managed labels from a PR that closed without being merged. When the
+/// PR *was* merged, `-merged` is left alone so this handler cannot race the
+/// merge path that owns it.
+async fn clear_labels(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    number: u64,
+    keep_merged: bool,
+) {
+    let merged = label_name(&config.labels.prefix, LABEL_MERGED);
+    let removes: Vec<String> = managed_labels(&config.labels.prefix)
+        .into_iter()
+        .filter(|label| !(keep_merged && label == &merged))
+        .collect();
+    apply_labels(state, spec, config, number, &[], &removes).await;
+}
+
+/// Remove anastome's labels when a PR closes, so a closed or abandoned PR does
+/// not keep advertising a queue slot.
+pub async fn handle_closed(state: Arc<AppState>, payload: &Value) {
+    let Some(repo_id) = payload["repository"]["id"].as_u64() else {
+        return;
+    };
+    let Some(number) = payload["pull_request"]["number"].as_u64() else {
+        return;
+    };
+    let merged = payload["pull_request"]["merged"].as_bool().unwrap_or(false);
+    let spec = {
+        let specs = state.repos.read().await;
+        specs.iter().find(|spec| spec.repo_id == repo_id).cloned()
+    };
+    let Some(spec) = spec else {
+        return;
+    };
+    let config = match config_for(&state, &spec).await {
+        Ok(config) => config,
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                error = %error_chain(&err),
+                "cannot load config to clear labels"
+            );
+            return;
+        }
+    };
+    clear_labels(&state, &spec, &config, number, merged).await;
 }
 
 const DISPATCH_HINT: &str = "Check that the workflow exists on the base branch, \
@@ -3212,6 +3477,44 @@ mod tests {
         )
         .unwrap();
         assert!(body.contains("Depends on #42; it must be merged first."));
+    }
+
+    #[test]
+    fn labels_follow_the_state_machine() {
+        let prefix = "anastome";
+        assert!(desired_labels(State::Candidate, prefix).is_empty());
+        assert!(desired_labels(State::Excluded, prefix).is_empty());
+        for state in [State::Queued, State::Rebasing, State::Dispatching] {
+            assert_eq!(desired_labels(state, prefix), vec!["anastome-queue"]);
+        }
+        for state in [State::Testing, State::Merging] {
+            assert_eq!(
+                desired_labels(state, prefix),
+                vec!["anastome-queue", "anastome-checks"]
+            );
+        }
+        assert_eq!(
+            desired_labels(State::Failed, prefix),
+            vec!["anastome-failed"]
+        );
+        assert_eq!(
+            desired_labels(State::Merged, prefix),
+            vec!["anastome-merged"]
+        );
+    }
+
+    #[test]
+    fn label_changes_leave_unmanaged_labels_alone() {
+        let managed = managed_labels("anastome");
+        let current = vec!["wip".to_string(), "Anastome-Queue".to_string()];
+        let desired = vec!["anastome-queue".to_string(), "anastome-checks".to_string()];
+        let (adds, removes) = label_changes(&current, &desired, &managed);
+        assert_eq!(adds, vec!["anastome-checks"]);
+        assert!(removes.is_empty());
+
+        let (adds, removes) = label_changes(&current, &[], &managed);
+        assert!(adds.is_empty());
+        assert_eq!(removes, vec!["anastome-queue"]);
     }
 
     #[test]

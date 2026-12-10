@@ -117,6 +117,9 @@ base: main
 enqueue:
   auto_authors: [serephus, "dependabot[bot]"]
   exclude_labels: [no-anastome, wip]
+labels:
+  enabled: true
+  prefix: anastome
 ci:
   workflows: [dev.yml]
   required_checks:

@@ -5,6 +5,10 @@ enqueue:
   auto_authors: [serephus, "dependabot[bot]"]
   exclude_labels: [no-anastome, wip]
 
+labels:
+  enabled: true
+  prefix: anastome
+
 committer:
   name: anastome
   email: anastome@users.noreply.github.com

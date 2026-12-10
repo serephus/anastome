@@ -117,17 +117,36 @@ Rules:
 
 ## 6. States
 
-| State | Meaning | Timeout |
-|---|---|---|
-| `candidate` | policy passes; not auto-enqueued and no valid `enqueue` | — |
-| `queued` | enqueued (auto or command); waiting for its turn | — |
-| `rebasing` | fetch/rebase/push in flight; intent persisted before push | 10 min |
-| `dispatching` | dispatch issued, verifying the run for `tested_sha` | 5 min |
-| `testing` | run verified, waiting for required checks | `ci.timeout` |
-| `merging` | merge call in flight | 2 min |
-| `failed` | evicted; **no auto-retry**. A patch-changing push (auto-author) or `@anastome enqueue` retries | — |
-| `excluded` | a label in `enqueue.exclude_labels` is present; not eligible | — |
-| `merged` | terminal | — |
+| State | Meaning | Label | Timeout |
+|---|---|---|---|
+| `candidate` | policy passes; not auto-enqueued and no valid `enqueue` | — | — |
+| `queued` | enqueued (auto or command); waiting for its turn | `-queue` | — |
+| `rebasing` | fetch/rebase/push in flight; intent persisted before push | `-queue` | 10 min |
+| `dispatching` | dispatch issued, verifying the run for `tested_sha` | `-queue` | 5 min |
+| `testing` | run verified, waiting for required checks | `-queue`, `-checks` | `ci.timeout` |
+| `merging` | merge call in flight | `-queue`, `-checks` | 2 min |
+| `failed` | evicted; **no auto-retry**. A patch-changing push (auto-author) or `@anastome enqueue` retries | `-failed` | — |
+| `excluded` | a label in `enqueue.exclude_labels` is present; not eligible | — | — |
+| `merged` | terminal | `-merged` | — |
+
+### Managed labels
+
+With `labels.enabled` (the default), the bot keeps `<prefix>-queue`,
+`<prefix>-checks`, `<prefix>-failed`, and `<prefix>-merged` in sync with the
+state above; `prefix` defaults to `anastome`. The set is **derived from the
+persisted state** on every reconcile, not from webhooks, so a restart or a
+missed event converges. Only these labels are ever removed; labels added by
+people are untouched.
+
+The labels are additive phases: an active PR keeps `-queue` and gains
+`-checks` while CI runs. `-failed` replaces the queue labels, and `-merged`
+replaces everything once the merge lands. `candidate` and `excluded` carry no
+managed label. Creating a label, adding it, or removing it is advisory: an API
+failure is logged and never blocks a transition. A PR that closes without a
+merge has its managed labels removed.
+
+Label writes can emit `pull_request labeled/unlabeled` events; the bot ignores
+its own label events so one transition cannot cause another full reconcile.
 
 ```
 candidate ──enqueue──► queued ──► rebasing ──► dispatching ──► testing ──► merging ──► merged
@@ -495,6 +514,11 @@ enqueue:
   # Adding any of these drops a queued PR; removing re-evaluates it.
   exclude_labels: [no-anastome, wip]
 
+labels:
+  # Advisory PR labels: <prefix>-queue, -checks, -failed, -merged.
+  enabled: true
+  prefix: anastome
+
 # The queue is fixed to semi-linear: rebase the head onto the base tip, test
 # it, then merge with a merge commit. There is no update/merge config.
 
@@ -538,8 +562,8 @@ valid config is left alone.
 | Permission | Why |
 |---|---|
 | `contents: write` | fetch, force-push PR branches, merge |
-| `pull_requests: write` | read PRs, merge, labels, comments |
-| `issues: write` | PR comments (commands) |
+| `pull_requests: write` | read PRs, merge |
+| `issues: write` | PR comments (commands) and managed labels |
 | `actions: write` | `workflow_dispatch`, read runs |
 | `checks: write` | read check runs and publish the `anastome` gate |
 | `metadata: read` | mandatory; also the collaborator-permission endpoint |
@@ -757,7 +781,8 @@ Implemented:
   check runs, merge, comments (`src/github.rs`);
 - webhook HMAC verification, dedupe, command handling, the attempt state
   machine, auto-enqueue, enqueue/patch-id rules, `max_queue`, attempt limits,
-  run cooldown, `run [--rebase]`, and `status` (`src/engine.rs`);
+  run cooldown, `run [--rebase]`, `status`, and managed state labels
+  (`src/engine.rs`);
 - axum server (`/webhook`, `/healthz`, `/version`) and bootstrap (`src/main.rs`).
 
 Deviations from the target design:
@@ -767,7 +792,8 @@ Deviations from the target design:
   still enforce I2.
 - **No sticky comment editing.** Commands and failures create plain comments.
 - **No incremental webhook pipeline.** Every non-command webhook triggers a
-  full reconcile; the 45 s tick is the fallback.
+  full reconcile, except anastome's own `labeled`/`unlabeled` events; the 45 s
+  tick is the fallback.
 - **No review/approval feature.** As specified, the enqueue command is the
   approval.
 - **`run` has a cooldown but no outstanding-run cap.**

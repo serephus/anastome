@@ -15,6 +15,8 @@ pub struct RepoConfig {
     #[serde(default)]
     pub enqueue: EnqueueConfig,
     #[serde(default)]
+    pub labels: LabelsConfig,
+    #[serde(default)]
     pub committer: CommitterConfig,
     pub ci: CiConfig,
     #[serde(default)]
@@ -32,6 +34,28 @@ pub struct EnqueueConfig {
     /// Labels that move a PR to `excluded`.
     #[serde(default)]
     pub exclude_labels: Vec<String>,
+}
+
+/// Labels anastome keeps in sync with each PR's persisted state. They are
+/// advisory: a failed label API call never blocks a queue transition.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelsConfig {
+    #[serde(default = "default_labels_enabled")]
+    pub enabled: bool,
+    /// Prefix of the managed labels; suffixes are fixed (`-queue`, `-checks`,
+    /// `-failed`, `-merged`).
+    #[serde(default = "default_label_prefix")]
+    pub prefix: String,
+}
+
+impl Default for LabelsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prefix: default_label_prefix(),
+        }
+    }
 }
 
 /// Identity used as the committer of rebased commits. The original authors
@@ -212,6 +236,24 @@ impl RepoConfig {
                 bail!("enqueue.auto_authors contains an empty login");
             }
         }
+        let prefix = &self.labels.prefix;
+        if prefix.trim().is_empty() {
+            bail!("labels.prefix must not be empty");
+        }
+        if !prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            bail!("labels.prefix may only contain letters, digits, `-`, `_`, or `.`");
+        }
+        // GitHub rejects label names longer than 50 characters.
+        const LONGEST_SUFFIX: usize = "-checks".len();
+        if prefix.len() + LONGEST_SUFFIX > 50 {
+            bail!(
+                "labels.prefix is too long (at most {} characters)",
+                50 - LONGEST_SUFFIX
+            );
+        }
         Ok(())
     }
 
@@ -296,6 +338,14 @@ fn default_prefix() -> String {
     "@anastome".into()
 }
 
+fn default_labels_enabled() -> bool {
+    true
+}
+
+fn default_label_prefix() -> String {
+    "anastome".into()
+}
+
 fn default_run_cooldown() -> Duration {
     Duration::from_secs(10 * 60)
 }
@@ -366,5 +416,33 @@ mod tests {
         let cfg = RepoConfig::parse(include_str!("../examples/config.example.yml")).unwrap();
         let labels = vec!["WIP".to_string()];
         assert_eq!(cfg.excluded_by(&labels), Some("wip"));
+    }
+
+    #[test]
+    fn labels_default_on() {
+        let cfg = RepoConfig::parse(include_str!("../examples/config.example.yml")).unwrap();
+        assert!(cfg.labels.enabled);
+        assert_eq!(cfg.labels.prefix, "anastome");
+    }
+
+    #[test]
+    fn labels_can_be_disabled_and_renamed() {
+        let text = include_str!("../examples/config.example.yml")
+            .replace("enabled: true", "enabled: false")
+            .replace("prefix: anastome", "prefix: mq");
+        let cfg = RepoConfig::parse(&text).unwrap();
+        assert!(!cfg.labels.enabled);
+        assert_eq!(cfg.labels.prefix, "mq");
+    }
+
+    #[test]
+    fn bad_label_prefix_is_rejected() {
+        let text = include_str!("../examples/config.example.yml")
+            .replace("prefix: anastome", "prefix: \"bad prefix\"");
+        assert!(RepoConfig::parse(&text).is_err());
+
+        let text = include_str!("../examples/config.example.yml")
+            .replace("prefix: anastome", "prefix: \"\"");
+        assert!(RepoConfig::parse(&text).is_err());
     }
 }

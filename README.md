@@ -88,6 +88,10 @@ GitHub reports the dependency merged, then it is rebased and tested normally.
 The `anastome` check is the merge gate: it turns green only after CI passed on a
 head that is rebased onto the tip and has no merge commits.
 
+Queue state is mirrored into labels (`anastome-queue`, `anastome-checks`,
+`anastome-failed`, `anastome-merged`) for filtering and at-a-glance status. The
+prefix is configurable, and `labels.enabled: false` turns the sync off.
+
 ## Deployment
 
 For the operator. Full walkthrough: [docs/SETUP.md](docs/SETUP.md).
