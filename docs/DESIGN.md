@@ -39,7 +39,8 @@ what makes "enqueue once, rebase many times" coherent without GitHub approvals.
   command from someone with write access, not a review.
 - Batching / rollups / speculative parallel checks. Serial by construction.
 - Fork PRs (the author allow-list and rebase-in-place both exclude them).
-- Stacked PRs. Rebasing a base PR invalidates its children; refused.
+- Automatic stacked-PR base retargeting. A stacked child must target `base` and
+  declare `@anastome depend #parent`; anastome never retargets a PR itself.
 - Multiple base branches per repo (storage supports it; config does not).
 - Backports, release queues, web UI, priority labels, reviewer assignment.
 - Arbitrary command grammar. Three commands: `enqueue`, `run`, and `status`.
@@ -297,12 +298,13 @@ undone.
 
 ## 8. Commands
 
-Three commands, parsed from `issue_comment.created`:
+Four commands, parsed from `issue_comment.created`:
 
 ```
 @anastome enqueue
 @anastome run [--rebase]
 @anastome status
+@anastome depend #123 | none
 ```
 
 - Prefix matching is case-insensitive. The comment must be on a PR
@@ -331,6 +333,7 @@ It returns the calculated highest role across repo/team/org/enterprise grants:
 | `run` | `admin`, `maintain`, `write`, **or the PR author** |
 | `run --rebase` | same as `run` |
 | `status` | any repository collaborator (`read` or above), **or the PR author** |
+| `depend #123` / `depend none` | `admin`, `maintain`, `write`, **or the PR author** |
 
 - Cache the result per `(repo, user id)` for 10 minutes.
 - `404` means no access: treat as `none`.
@@ -347,6 +350,9 @@ It returns the calculated highest role across repo/team/org/enterprise grants:
 - Both commands require the PR head to be a branch **in the same repository**.
   A fork PR is refused with a comment: `workflow_dispatch` takes a ref in the
   base repo, which a fork branch is not.
+- `depend` requires the PR to target `base`; a stacked child that targets its
+  parent branch must be retargeted manually first. `depend` does not enqueue
+  either PR.
 
 ### 8.2 `run` semantics
 
@@ -381,7 +387,28 @@ base, dispatched run link, attempts, last error, and any tracked user run.
   transitions do not delete it.
 - An untracked PR gets a short "not tracked yet" reply instead of being ignored.
 
-### 8.4 Dequeue
+### 8.4 `depend` semantics
+
+`@anastome depend #123` records that the current PR must not be attempted until
+PR #123 is merged. It is an ordering constraint, not an approval: neither PR is
+enqueued by the command.
+
+- One direct dependency per PR; chains (`C -> B -> A`) are supported.
+- The dependency must be an open, same-repository PR targeting the same `base`.
+- Reject self-dependencies and any edge that would close a cycle.
+- If the dependency closes without merging, the waiting PR moves to `failed`
+  with that reason. `depend #other` or `enqueue` can recover it.
+- The queue walks entries in `enqueued_at` order and skips a blocked PR, so an
+  independent PR behind it can still land.
+- A dependency is satisfied only when GitHub reports it `merged`. The child is
+  then rebased onto the new base; because a merge commit makes the old parent
+  tip an ancestor of the base, only the child's own commits are replayed.
+- A base advance can change the child's `patch-id` without changing its head.
+  That is not an author push and must not void a manual enqueue; the reconciler
+  refreshes `enqueued_patch_id` in that case.
+- `@anastome depend none` clears the edge.
+
+### 8.5 Dequeue
 
 There is no `dequeue` command. To remove a queued PR:
 
@@ -557,6 +584,8 @@ Dependabot PRs are normally in `enqueue.auto_authors`, so no command is needed.
 | merge 405 conflict | author | evict |
 | audit mismatch | invariant | alert, comment, no auto-fix |
 | PR closed/merged elsewhere | terminal | drop |
+| dependency closed without merging | policy | waiting PR → `failed`; comment |
+| dependency edge creates a cycle | policy | reject, reply |
 | exclude label added | policy | cancel run, clear `ACTIVE`, `excluded`; comment |
 | exclude label removed | policy | `candidate`; auto-authors re-enqueue |
 | permission API unavailable | policy | fail closed, reply |
@@ -634,7 +663,7 @@ anastome/
     ├── storage.rs            # redb tables, records, transitions
     ├── engine.rs             # reconcile + attempt state machine
     ├── policy.rs             # eligibility
-    ├── commands.rs           # enqueue / run / status parsing
+    ├── commands.rs           # enqueue / run / status / depend parsing
     ├── git.rs                # mirror, worktree, rebase, patch-id
     ├── github.rs             # App auth, API, webhooks
     └── server.rs             # axum

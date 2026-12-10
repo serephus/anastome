@@ -1,8 +1,14 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Enqueue,
-    Run { rebase: bool },
+    Run {
+        rebase: bool,
+    },
     Status,
+    /// Set (`Some`) or clear (`None`) the PR this one must wait for.
+    Depend {
+        on: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +28,8 @@ pub enum Parsed {
 /// `@anastome run`
 /// `@anastome run --rebase`
 /// `@anastome status`
+/// `@anastome depend #123`
+/// `@anastome depend none`
 pub fn parse(prefix: &str, body: &str) -> Parsed {
     let body = body.trim_start();
     let Some(rest) = strip_prefix_ci(body, prefix) else {
@@ -60,8 +68,30 @@ pub fn parse(prefix: &str, body: &str) -> Parsed {
                 Parsed::Command(Command::Status)
             }
         }
+        "depend" => match words.next() {
+            Some(arg) if words.next().is_none() => {
+                if arg.eq_ignore_ascii_case("none") {
+                    Parsed::Command(Command::Depend { on: None })
+                } else {
+                    match parse_pr_number(arg) {
+                        Some(on) => Parsed::Command(Command::Depend { on: Some(on) }),
+                        None => Parsed::Unknown,
+                    }
+                }
+            }
+            _ => Parsed::Unknown,
+        },
         _ => Parsed::Unknown,
     }
+}
+
+/// Accept `#123` and `123`, but nothing else.
+fn parse_pr_number(arg: &str) -> Option<u64> {
+    let digits = arg.strip_prefix('#').unwrap_or(arg);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|number| *number > 0)
 }
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -73,7 +103,8 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-pub const HELP: &str = "commands: `enqueue`, `run`, `run --rebase`, `status`";
+pub const HELP: &str =
+    "commands: `enqueue`, `run`, `run --rebase`, `status`, `depend #123`, `depend none`";
 
 #[cfg(test)]
 mod tests {
@@ -99,6 +130,18 @@ mod tests {
             parse(P, " @ANASTOME  Status "),
             Parsed::Command(Command::Status)
         );
+        assert_eq!(
+            parse(P, "@anastome depend #123"),
+            Parsed::Command(Command::Depend { on: Some(123) })
+        );
+        assert_eq!(
+            parse(P, "  @ANASTOME   DEPEND   42 "),
+            Parsed::Command(Command::Depend { on: Some(42) })
+        );
+        assert_eq!(
+            parse(P, "@anastome depend none"),
+            Parsed::Command(Command::Depend { on: None })
+        );
     }
 
     #[test]
@@ -115,6 +158,12 @@ mod tests {
         assert_eq!(parse(P, "@anastome run --rebase now"), Parsed::Unknown);
         assert_eq!(parse(P, "@anastome status now"), Parsed::Unknown);
         assert_eq!(parse(P, "@anastome dequeue"), Parsed::Unknown);
+        assert_eq!(parse(P, "@anastome depend"), Parsed::Unknown);
+        assert_eq!(parse(P, "@anastome depend #0"), Parsed::Unknown);
+        assert_eq!(parse(P, "@anastome depend #abc"), Parsed::Unknown);
+        assert_eq!(parse(P, "@anastome depend #12x"), Parsed::Unknown);
+        assert_eq!(parse(P, "@anastome depend #1 #2"), Parsed::Unknown);
+        assert_eq!(parse(P, "@anastome depend 1 now"), Parsed::Unknown);
     }
 
     #[test]

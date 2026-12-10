@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ const EVENTS: TableDefinition<&str, EventRecord> = TableDefinition::new("events"
 const WATCHES: TableDefinition<PrKey, WatchRecord> = TableDefinition::new("run_watches");
 const COMMENTS: TableDefinition<PrKey, CommentIds> = TableDefinition::new("comments");
 const MIRRORS: TableDefinition<MirrorKey, MirrorRecord> = TableDefinition::new("check_mirrors");
+const DEPENDENCIES: TableDefinition<PrKey, DependencyRecord> = TableDefinition::new("dependencies");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -195,6 +197,16 @@ pub struct CommentIds {
     pub ids: Vec<u64>,
 }
 
+/// A PR this PR must wait for. The edge is stored separately from `PrRecord`
+/// so adding it does not change the on-disk record layout.
+#[derive(Debug, Clone, Value)]
+pub struct DependencyRecord {
+    pub on: u64,
+    pub requested_by: String,
+    pub requested_by_id: u64,
+    pub created_at: i64,
+}
+
 pub struct Storage {
     db: Arc<Database>,
 }
@@ -253,6 +265,7 @@ impl Storage {
             txn.open_table(WATCHES)?;
             txn.open_table(COMMENTS)?;
             txn.open_table(MIRRORS)?;
+            txn.open_table(DEPENDENCIES)?;
         }
         txn.commit()?;
         Ok(())
@@ -330,20 +343,23 @@ impl Storage {
         Ok(out)
     }
 
+    /// All queued PRs on `base`, in landing order.
+    pub fn queued(&self, repo_id: u64, base: &str) -> Result<Vec<(u64, PrRecord)>> {
+        let mut queued: Vec<(i64, u64, PrRecord)> = self
+            .list_prs(repo_id)?
+            .into_iter()
+            .filter(|(_, pr)| pr.base == base && pr.state == State::Queued.as_u8())
+            .map(|(number, pr)| (pr.enqueued_at, number, pr))
+            .collect();
+        queued.sort_unstable_by_key(|(enqueued_at, number, _)| (*enqueued_at, *number));
+        Ok(queued
+            .into_iter()
+            .map(|(_, number, pr)| (number, pr))
+            .collect())
+    }
+
     pub fn next_queued(&self, repo_id: u64, base: &str) -> Result<Option<(u64, PrRecord)>> {
-        let mut best: Option<(u64, PrRecord)> = None;
-        for (number, pr) in self.list_prs(repo_id)? {
-            if pr.base != base || pr.state != State::Queued.as_u8() {
-                continue;
-            }
-            if best
-                .as_ref()
-                .is_none_or(|(_, current)| pr.enqueued_at < current.enqueued_at)
-            {
-                best = Some((number, pr));
-            }
-        }
-        Ok(best)
+        Ok(self.queued(repo_id, base)?.into_iter().next())
     }
 
     /// Number of queued PRs on `base` that precede `number` in queue order.
@@ -798,6 +814,58 @@ impl Storage {
         Ok(())
     }
 
+    pub fn set_dependency(
+        &self,
+        repo_id: u64,
+        number: u64,
+        record: &DependencyRecord,
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut dependencies = txn.open_table(DEPENDENCIES)?;
+            dependencies.insert(PrKey { repo_id, number }, record.clone())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_dependency(&self, repo_id: u64, number: u64) -> Result<Option<DependencyRecord>> {
+        let txn = self.db.begin_read()?;
+        let dependencies = txn.open_table(DEPENDENCIES)?;
+        Ok(dependencies
+            .get(&PrKey { repo_id, number })?
+            .map(|value| value.value()))
+    }
+
+    pub fn clear_dependency(&self, repo_id: u64, number: u64) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut dependencies = txn.open_table(DEPENDENCIES)?;
+            dependencies.remove(&PrKey { repo_id, number })?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Whether `from` already reaches `target` through dependency edges. Used
+    /// to reject a new edge that would close a cycle (including a self edge).
+    /// A pre-existing cycle is also treated as reachable: the data is invalid
+    /// and no new edge should join it.
+    pub fn dependency_reaches(&self, repo_id: u64, from: u64, target: u64) -> Result<bool> {
+        let mut current = from;
+        let mut seen = HashSet::new();
+        while seen.insert(current) {
+            if current == target {
+                return Ok(true);
+            }
+            let Some(record) = self.get_dependency(repo_id, current)? else {
+                return Ok(false);
+            };
+            current = record.on;
+        }
+        Ok(true)
+    }
+
     pub fn put_mirror(
         &self,
         repo_id: u64,
@@ -1126,5 +1194,73 @@ mod tests {
         assert_eq!(storage.queued_ahead(1, "other", 1).unwrap(), None);
         storage.put_pr(1, 4, &pr("main")).unwrap();
         assert_eq!(storage.queued_ahead(1, "main", 4).unwrap(), None);
+    }
+
+    #[test]
+    fn dependency_roundtrip_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
+        let record = DependencyRecord {
+            on: 3,
+            requested_by: "serephus".into(),
+            requested_by_id: 1,
+            created_at: now(),
+        };
+        storage.set_dependency(1, 2, &record).unwrap();
+        assert_eq!(storage.get_dependency(1, 2).unwrap().unwrap().on, 3);
+        assert!(storage.get_dependency(1, 3).unwrap().is_none());
+
+        storage.clear_dependency(1, 2).unwrap();
+        assert!(storage.get_dependency(1, 2).unwrap().is_none());
+    }
+
+    #[test]
+    fn dependency_cycles_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
+        let dep = |on| DependencyRecord {
+            on,
+            requested_by: "serephus".into(),
+            requested_by_id: 1,
+            created_at: now(),
+        };
+        // 2 -> 3 -> 4
+        storage.set_dependency(1, 2, &dep(3)).unwrap();
+        storage.set_dependency(1, 3, &dep(4)).unwrap();
+
+        assert!(!storage.dependency_reaches(1, 3, 2).unwrap());
+        assert!(storage.dependency_reaches(1, 2, 2).unwrap());
+        assert!(storage.dependency_reaches(1, 2, 4).unwrap());
+        assert!(!storage.dependency_reaches(1, 4, 2).unwrap());
+
+        // A pre-existing cycle is treated as blocking a new edge.
+        storage.set_dependency(1, 4, &dep(2)).unwrap();
+        assert!(storage.dependency_reaches(1, 2, 9).unwrap());
+    }
+
+    #[test]
+    fn queued_lists_in_landing_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
+        let mut late = pr("main");
+        late.enqueued_at = 20;
+        late.state = State::Queued.as_u8();
+        let mut early = pr("main");
+        early.enqueued_at = 10;
+        early.state = State::Queued.as_u8();
+        let mut excluded = pr("main");
+        excluded.enqueued_at = 5;
+        excluded.state = State::Candidate.as_u8();
+        storage.put_pr(1, 1, &late).unwrap();
+        storage.put_pr(1, 2, &early).unwrap();
+        storage.put_pr(1, 3, &excluded).unwrap();
+
+        let numbers: Vec<u64> = storage
+            .queued(1, "main")
+            .unwrap()
+            .into_iter()
+            .map(|(number, _)| number)
+            .collect();
+        assert_eq!(numbers, vec![2, 1]);
     }
 }
