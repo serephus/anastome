@@ -126,7 +126,10 @@ in
           User = "anastome";
           Group = "anastome";
           StateDirectory = "anastome";
+          StateDirectoryMode = "0700";
           WorkingDirectory = stateDir;
+          # The process holds the App key and installation tokens in memory.
+          LimitCORE = 0;
           Restart = "always";
           RestartSec = 10;
           UMask = "0077";

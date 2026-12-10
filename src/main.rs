@@ -82,8 +82,16 @@ async fn main() -> Result<()> {
     });
 
     // Log the configs that loaded; missing repositories are retried by the tick.
-    for (id, config) in state.configs.read().await.iter() {
-        tracing::info!(repo_id = id, base = %config.base, "config loaded");
+    {
+        let specs = state.repos.read().await;
+        for (id, config) in state.configs.read().await.iter() {
+            let name = specs
+                .iter()
+                .find(|spec| spec.repo_id == *id)
+                .map(|spec| spec.full_name())
+                .unwrap_or_else(|| id.to_string());
+            tracing::info!(repo = %name, repo_id = id, base = %config.base, "config loaded");
+        }
     }
 
     server::serve(state, args.bind).await

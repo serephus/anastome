@@ -89,11 +89,19 @@ webhook secret when you exchange the temporary code, so it saves both manual
 steps:
 
 ```console
-gh api --method POST "app-manifests/$CODE/conversions" > /tmp/anastome-app.json
-jq -r .id /tmp/anastome-app.json
-jq -r .pem /tmp/anastome-app.json > /tmp/anastome-app.pem
-jq -r .webhook_secret /tmp/anastome-app.json > /tmp/anastome-webhook.txt
+umask 077
+dir=$(mktemp -d)
+gh api --method POST "app-manifests/$CODE/conversions" > "$dir/app.json"
+jq -r .id "$dir/app.json"
+jq -r .pem "$dir/app.json" > "$dir/app.pem"
+jq -r .webhook_secret "$dir/app.json" > "$dir/webhook.txt"
+# Move both files into your secret store, then:
+rm -r "$dir"
 ```
+
+The response is the only copy of the private key, and it contains the webhook
+secret. Keep it in a private directory and delete it once the values are in
+your encrypted secret store.
 
 `redirect_url` in the manifest points at the repository page, so the `code` is
 in the address bar after GitHub redirects back. Exchange it within an hour.
@@ -213,10 +221,22 @@ tested head. `git log --graph --first-parent` should show the ladder.
 
 ## Troubleshooting
 
+The daemon logs the full error chain and tags API failures with the HTTP
+status. Every repository warning also carries `repo`, `installation`, and
+(when applicable) `pr`, so `journalctl -u anastome` is usually enough to tell
+which grant or object failed. Set `RUST_LOG=anastome=debug` to also see
+repositories that have no usable `.github/anastome.yml`. Keep the filter scoped
+to `anastome`; a global `trace` level can make HTTP dependencies log request
+details.
+
 | Symptom | Likely cause |
 |---|---|
-| `/webhook` returns 401 | webhook secret mismatch |
-| dispatch 404/422 | workflow has no `workflow_dispatch`, or wrong file name |
+| `/webhook` returns 401 | webhook secret mismatch; the log says `signature mismatch` or which header is missing |
+| `GitHub API error (HTTP 401): Bad credentials` | the App ID/private key pair is wrong, expired, or the key was rotated; update `APP_PRIVATE_KEY_FILE` |
+| `GitHub API error (HTTP 403): Resource not accessible by integration` | the installation lacks a permission the App requests, is suspended, or the repository is outside the installation; approve the permission update/reinstall the App |
+| `GitHub API error (HTTP 404)` while listing installation repositories | the App is not installed on that repository/account, or the installation ID is stale |
+| `GitHub API error (HTTP 429)`, or 403 with `rate limit resets at ...` | API rate limit; wait for the reset or reduce the number of managed repositories/commands |
+| dispatch 404/422 | workflow has no `workflow_dispatch`, or wrong file name; the command reply repeats this hint |
 | checks never satisfied | required check is produced by a `pull_request` workflow (reports on `refs/pull/N/merge`) |
 | push denied on a Dependabot PR | a ruleset on `dependabot/*` is blocking the App; narrow the ruleset |
 | queue stuck | `journalctl -u anastome`; a stale `ACTIVE` record is cleared on the next reconcile |
