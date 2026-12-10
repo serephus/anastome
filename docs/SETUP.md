@@ -213,6 +213,7 @@ On a test PR:
 ```
 @anastome run --rebase
 @anastome enqueue
+@anastome status
 ```
 
 The run should appear on the rebased head; the merge should produce a merge

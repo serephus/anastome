@@ -42,7 +42,7 @@ what makes "enqueue once, rebase many times" coherent without GitHub approvals.
 - Stacked PRs. Rebasing a base PR invalidates its children; refused.
 - Multiple base branches per repo (storage supports it; config does not).
 - Backports, release queues, web UI, priority labels, reviewer assignment.
-- Arbitrary command grammar. Two commands: `enqueue` and `run`.
+- Arbitrary command grammar. Three commands: `enqueue`, `run`, and `status`.
 
 ## 3. Why not off-the-shelf
 
@@ -297,11 +297,12 @@ undone.
 
 ## 8. Commands
 
-Two commands, parsed from `issue_comment.created`:
+Three commands, parsed from `issue_comment.created`:
 
 ```
 @anastome enqueue
 @anastome run [--rebase]
+@anastome status
 ```
 
 - Prefix matching is case-insensitive. The comment must be on a PR
@@ -329,6 +330,7 @@ It returns the calculated highest role across repo/team/org/enterprise grants:
 | `enqueue` | `admin`, `maintain`, or `write` |
 | `run` | `admin`, `maintain`, `write`, **or the PR author** |
 | `run --rebase` | same as `run` |
+| `status` | any repository collaborator (`read` or above), **or the PR author** |
 
 - Cache the result per `(repo, user id)` for 10 minutes.
 - `404` means no access: treat as `none`.
@@ -364,9 +366,24 @@ It returns the calculated highest role across repo/team/org/enterprise grants:
 - User runs are ignored by the queue: the bot tracks only the run id returned by
   its own dispatch.
 
-### 8.3 Dequeue
+### 8.3 `status` semantics
 
-There are only two commands, so there is no `dequeue`. To remove a queued PR:
+`status` is informational and never changes queue state. It reports the stored
+record for the PR: current state, queue position, enqueued-by, tested head and
+base, dispatched run link, attempts, last error, and any tracked user run.
+
+- It works on closed, merged, draft, fork, and wrong-base PRs too; the report
+  explains why such a PR is not managed. The other commands stay restricted to
+  open, same-repository PRs on the configured base.
+- The PR number is always in the same repository, so the queue position is
+  relative to other PRs targeting `base`.
+- The reply is a normal comment, not a transient status comment, so later
+  transitions do not delete it.
+- An untracked PR gets a short "not tracked yet" reply instead of being ignored.
+
+### 8.4 Dequeue
+
+There is no `dequeue` command. To remove a queued PR:
 
 - add a label in `enqueue.exclude_labels`, or
 - close the PR.
@@ -617,7 +634,7 @@ anastome/
     ├── storage.rs            # redb tables, records, transitions
     ├── engine.rs             # reconcile + attempt state machine
     ├── policy.rs             # eligibility
-    ├── commands.rs           # enqueue / run parsing
+    ├── commands.rs           # enqueue / run / status parsing
     ├── git.rs                # mirror, worktree, rebase, patch-id
     ├── github.rs             # App auth, API, webhooks
     └── server.rs             # axum
@@ -661,7 +678,8 @@ systemd unit, and optionally an nginx vhost. Secrets are `LoadCredential`s.
   deliveries; format-version refusal.
 - **Commands**: permission matrix (admin/maintain/write/read/none/author);
   `enqueue` idempotence; failed → enqueue retry; draft rejection; `run` while
-  active; `--rebase`; cooldown; patch-id voiding on push.
+  active; `--rebase`; cooldown; patch-id voiding on push; `status` formatting
+  for every state.
 - **Git**: up-to-date, behind, diverged, merged-main, conflict, empty, signed.
 - **CI**: dispatch with/without `run_id`; `head_sha` mismatch; missing workflow;
   check timeout; checks on the wrong SHA.
@@ -690,9 +708,11 @@ systemd unit, and optionally an nginx vhost. Secrets are `LoadCredential`s.
 - **Draft enqueue**: assumed rejection ("mark ready first") rather than storing
   the intent.
 - **`run --rebase` while active**: assumed rejection.
-- **`maintain` role**: assumed allowed for both commands.
-- **`dequeue`**: not a command in v1 (two commands only). Exclude label or close.
-- **Two commands forever?** A `dequeue`/`status` command is easy to add later.
+- **`maintain` role**: assumed allowed for both queue-changing commands.
+- **`dequeue`**: not a command in v1 (three commands: `enqueue`, `run`,
+  `status`). Exclude label or close.
+- **More commands?** A `dequeue` command is easy to add later; `status` was
+  added without changing the queue state machine.
 
 ## 22. Implementation status (v0.1)
 
@@ -708,7 +728,7 @@ Implemented:
   check runs, merge, comments (`src/github.rs`);
 - webhook HMAC verification, dedupe, command handling, the attempt state
   machine, auto-enqueue, enqueue/patch-id rules, `max_queue`, attempt limits,
-  run cooldown, and `run [--rebase]` (`src/engine.rs`);
+  run cooldown, `run [--rebase]`, and `status` (`src/engine.rs`);
 - axum server (`/webhook`, `/healthz`, `/version`) and bootstrap (`src/main.rs`).
 
 Deviations from the target design:

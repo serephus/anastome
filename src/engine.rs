@@ -1994,16 +1994,6 @@ async fn run_command(
         .github
         .pull(spec.installation_id, &spec.owner, &spec.name, number)
         .await?;
-    if pull.merged || !pull.state.eq_ignore_ascii_case("open") {
-        comment_best_effort(
-            &state,
-            spec,
-            number,
-            "anastome: this PR is already merged or closed.",
-        )
-        .await;
-        return Ok(());
-    }
     let is_author = pull.user.login.eq_ignore_ascii_case(login);
 
     let full_name = spec.full_name();
@@ -2012,31 +2002,49 @@ async fn run_command(
         .repo
         .as_ref()
         .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&full_name));
-    if !same_repo {
-        state
-            .github
-            .comment(
-                spec.installation_id,
-                &spec.owner,
-                &spec.name,
+    let manages_base = pull.base.r#ref.as_deref() == Some(config.base.as_str());
+
+    // `status` is informational, so it works on any PR, including closed,
+    // draft, fork, and wrong-base ones; those are exactly the cases where the
+    // report is useful. The queue-changing commands need a live PR that this
+    // repository's configuration manages.
+    if !matches!(command, Command::Status) {
+        if pull.merged || !pull.state.eq_ignore_ascii_case("open") {
+            comment_best_effort(
+                &state,
+                spec,
                 number,
-                "anastome: fork PRs are not supported.",
+                "anastome: this PR is already merged or closed.",
             )
-            .await?;
-        return Ok(());
-    }
-    if pull.base.r#ref.as_deref() != Some(config.base.as_str()) {
-        state
-            .github
-            .comment(
-                spec.installation_id,
-                &spec.owner,
-                &spec.name,
-                number,
-                &format!("anastome: this bot only manages `{}`.", config.base),
-            )
-            .await?;
-        return Ok(());
+            .await;
+            return Ok(());
+        }
+        if !same_repo {
+            state
+                .github
+                .comment(
+                    spec.installation_id,
+                    &spec.owner,
+                    &spec.name,
+                    number,
+                    "anastome: fork PRs are not supported.",
+                )
+                .await?;
+            return Ok(());
+        }
+        if !manages_base {
+            state
+                .github
+                .comment(
+                    spec.installation_id,
+                    &spec.owner,
+                    &spec.name,
+                    number,
+                    &format!("anastome: this bot only manages `{}`.", config.base),
+                )
+                .await?;
+            return Ok(());
+        }
     }
 
     let role: Option<Role> = match state
@@ -2297,7 +2305,277 @@ async fn run_command(
             )?;
             Ok(())
         }
+        Command::Status => {
+            if role.is_none() && !is_author {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: you need read access to view the status.",
+                    )
+                    .await?;
+                return Ok(());
+            }
+            let Some(record) = state.storage.get_pr(spec.repo_id, number)? else {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: this PR is not tracked yet; try again after the next reconcile.",
+                    )
+                    .await?;
+                return Ok(());
+            };
+            let watch = state.storage.get_watch(spec.repo_id, number)?;
+            let active = state.storage.active(spec.repo_id, &config.base)?;
+            let waiting = queue_depth(&state, spec, &config.base)?;
+            let ahead = state
+                .storage
+                .queued_ahead(spec.repo_id, &config.base, number)?;
+            let body = format_status(
+                spec,
+                config,
+                &pull,
+                &record,
+                watch.as_ref(),
+                active,
+                ahead,
+                waiting,
+            )?;
+            state
+                .github
+                .comment(spec.installation_id, &spec.owner, &spec.name, number, &body)
+                .await?;
+            Ok(())
+        }
     }
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn human_age(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 5 {
+        "just now".to_owned()
+    } else if seconds < 60 {
+        format!("{seconds}s ago")
+    } else if seconds < 3600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    }
+}
+
+/// Collapse whitespace so a stored error that spans lines stays readable in a
+/// single markdown bullet.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_status(
+    spec: &RepoSpec,
+    config: &RepoConfig,
+    pull: &PullRequest,
+    pr: &PrRecord,
+    watch: Option<&WatchRecord>,
+    active: Option<u64>,
+    ahead: Option<usize>,
+    waiting: usize,
+) -> Result<String> {
+    let state = pr.state()?;
+    let in_progress = active.is_some_and(|number| number != pull.number);
+    let position = ahead.map(|ahead| {
+        (
+            ahead + usize::from(in_progress) + 1,
+            waiting + usize::from(in_progress),
+        )
+    });
+
+    // GitHub's view wins over a record that has not been reconciled yet.
+    let mut body = if pull.merged {
+        match pull.merge_commit_sha.as_deref() {
+            Some(sha) => format!("anastome: **merged** as `{}`", short_sha(sha)),
+            None => "anastome: **merged**".to_owned(),
+        }
+    } else if !pull.state.eq_ignore_ascii_case("open") {
+        format!(
+            "anastome: **{}** — this PR is not open",
+            pull.state.to_ascii_lowercase()
+        )
+    } else {
+        match state {
+            State::Candidate => "anastome: **candidate** — not queued".to_owned(),
+            State::Queued => match position {
+                Some((position, total)) => format!(
+                    "anastome: **queued** — position {position} of {total} on `{}`",
+                    config.base
+                ),
+                None => format!("anastome: **queued** on `{}`", config.base),
+            },
+            State::Rebasing => format!(
+                "anastome: **rebasing** — preparing `{}` on `{}`",
+                pr.tested_sha
+                    .as_deref()
+                    .map(short_sha)
+                    .unwrap_or("the head"),
+                config.base
+            ),
+            State::Dispatching => "anastome: **dispatching** — CI dispatch in progress".to_owned(),
+            State::Testing => "anastome: **testing**".to_owned(),
+            State::Merging => "anastome: **merging** — checks passed".to_owned(),
+            State::Failed => "anastome: **failed**".to_owned(),
+            State::Merged => "anastome: **merged**".to_owned(),
+            State::Excluded => "anastome: **excluded**".to_owned(),
+        }
+    };
+
+    let mut details = Vec::new();
+    if pr.head_ref.is_empty() {
+        details.push(format!("- Head `{}`", short_sha(&pr.head_sha)));
+    } else {
+        details.push(format!(
+            "- Head `{}` (branch `{}`)",
+            short_sha(&pr.head_sha),
+            pr.head_ref
+        ));
+    }
+
+    let show_tested = state.is_active() || matches!(state, State::Failed | State::Merged);
+    if show_tested && let Some(tested) = pr.tested_sha.as_deref() {
+        match pr.base_oid.as_deref() {
+            Some(base) => details.push(format!(
+                "- Tested head `{}` (base `{}`)",
+                short_sha(tested),
+                short_sha(base)
+            )),
+            None => details.push(format!("- Tested head `{}`", short_sha(tested))),
+        }
+    }
+
+    if let Some(run_id) = pr.run_id {
+        details.push(format!(
+            "- Run [#{run_id}]({})",
+            actions_run_url(spec, run_id)
+        ));
+    }
+
+    let queued_or_active = matches!(
+        state,
+        State::Queued | State::Rebasing | State::Dispatching | State::Testing | State::Merging
+    );
+    if pr.enqueued_at > 0 && (queued_or_active || pr.enqueued_by.is_some()) {
+        let by = match pr.enqueued_by.as_deref() {
+            Some(login) => format!("by @{login}"),
+            None => "automatically".to_owned(),
+        };
+        details.push(format!(
+            "- Enqueued {by} · {}",
+            human_age(now() - pr.enqueued_at)
+        ));
+    }
+
+    if state.is_active() && pr.generation > 0 {
+        details.push(format!("- Attempt {}", pr.generation));
+    }
+
+    if !pull.merged
+        && state != State::Merged
+        && let Some(error) = pr.last_error.as_deref()
+        && !error.is_empty()
+    {
+        details.push(format!("- Last error: {}", one_line(error)));
+    }
+
+    if let Some(watch) = watch {
+        details.push(format!(
+            "- User run in progress on `{}` · requested {}",
+            short_sha(&watch.head_sha),
+            human_age(now() - watch.requested_at)
+        ));
+    }
+
+    if !pull.merged && pull.state.eq_ignore_ascii_case("open") {
+        match state {
+            State::Candidate => {
+                if pull.draft {
+                    details.push(
+                        "- PR is a draft; mark it ready for review to make it eligible.".to_owned(),
+                    );
+                } else if pull.base.r#ref.as_deref() != Some(config.base.as_str()) {
+                    let found = pull.base.r#ref.as_deref().unwrap_or("(unknown)");
+                    details.push(format!(
+                        "- This bot manages `{}`; the PR targets `{found}`.",
+                        config.base
+                    ));
+                } else if pull
+                    .head
+                    .repo
+                    .as_ref()
+                    .is_none_or(|repo| !repo.full_name.eq_ignore_ascii_case(&spec.full_name()))
+                {
+                    details.push(
+                        "- Fork PRs are not managed; the head must be a branch in this repository."
+                            .to_owned(),
+                    );
+                } else if let Some(label) = config.excluded_by(&pull.labels()) {
+                    details.push(format!("- Excluded by label `{label}`."));
+                } else if config.is_auto_author(&pull.user.login) {
+                    if waiting >= config.limits.max_queue {
+                        details.push(format!(
+                            "- The queue is full ({waiting}/{}); it will enter when space frees.",
+                            config.limits.max_queue
+                        ));
+                    } else {
+                        details.push("- Waiting to be enqueued automatically.".to_owned());
+                    }
+                } else {
+                    details.push(format!(
+                        "- Comment `{} enqueue` to queue it.",
+                        config.commands.prefix
+                    ));
+                }
+            }
+            State::Excluded => {
+                if let Some(label) = config.excluded_by(&pull.labels()) {
+                    details.push(format!("- Excluded by label `{label}`."));
+                } else {
+                    details.push("- Excluded by a configured label.".to_owned());
+                }
+                details.push(format!(
+                    "- Remove the label and comment `{} enqueue` to re-evaluate.",
+                    config.commands.prefix
+                ));
+            }
+            State::Failed => {
+                details.push(format!(
+                    "- Comment `{} enqueue` to retry.",
+                    config.commands.prefix
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if !details.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(&details.join("\n"));
+    }
+    body.push_str(&format!(
+        "\n\nUpdated {}.",
+        human_age(now() - pr.updated_at)
+    ));
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -2417,5 +2695,199 @@ mod tests {
             ),
             CheckOutcome::Success
         );
+    }
+
+    use crate::github::{BranchRef, Label, RepoRef, User};
+
+    fn test_config() -> RepoConfig {
+        RepoConfig::parse(include_str!("../examples/config.example.yml")).unwrap()
+    }
+
+    fn test_spec() -> RepoSpec {
+        RepoSpec {
+            repo_id: 1,
+            owner: "owner".into(),
+            name: "repo".into(),
+            installation_id: 1,
+            default_branch: "main".into(),
+        }
+    }
+
+    fn test_pull() -> PullRequest {
+        let repo = Some(RepoRef {
+            full_name: "owner/repo".into(),
+        });
+        PullRequest {
+            number: 7,
+            user: User {
+                login: "alice".into(),
+                id: 2,
+            },
+            base: BranchRef {
+                sha: "b".repeat(40),
+                r#ref: Some("main".into()),
+                repo: repo.clone(),
+            },
+            head: BranchRef {
+                sha: "a".repeat(40),
+                r#ref: Some("feature".into()),
+                repo,
+            },
+            draft: false,
+            state: "open".into(),
+            labels: Vec::new(),
+            mergeable: None,
+            merged: false,
+            merge_commit_sha: None,
+        }
+    }
+
+    fn test_pr(state: State) -> PrRecord {
+        PrRecord {
+            author: "alice".into(),
+            author_id: 2,
+            base: "main".into(),
+            head_ref: "feature".into(),
+            head_sha: "a".repeat(40),
+            state: state.as_u8(),
+            base_oid: None,
+            tested_sha: None,
+            check_run_id: None,
+            check_run_sha: None,
+            run_id: None,
+            patch_id: "patch".into(),
+            enqueued_by: None,
+            enqueued_by_id: None,
+            enqueued_patch_id: None,
+            attempts: 0,
+            generation: 0,
+            enqueued_at: 0,
+            comment_id: None,
+            last_run_at: None,
+            last_run_id: None,
+            last_error: None,
+            updated_at: now(),
+        }
+    }
+
+    fn render(
+        pr: &PrRecord,
+        pull: &PullRequest,
+        watch: Option<&WatchRecord>,
+        active: Option<u64>,
+        ahead: Option<usize>,
+        waiting: usize,
+    ) -> String {
+        format_status(
+            &test_spec(),
+            &test_config(),
+            pull,
+            pr,
+            watch,
+            active,
+            ahead,
+            waiting,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn status_queued_reports_position() {
+        let mut pr = test_pr(State::Queued);
+        pr.enqueued_at = now() - 120;
+        let body = render(&pr, &test_pull(), None, Some(9), Some(1), 3);
+        assert!(body.contains("**queued** — position 3 of 4"));
+        assert!(body.contains("Enqueued automatically"));
+    }
+
+    #[test]
+    fn status_testing_shows_run_and_attempt() {
+        let mut pr = test_pr(State::Testing);
+        pr.base_oid = Some("b".repeat(40));
+        pr.tested_sha = Some("c".repeat(40));
+        pr.run_id = Some(42);
+        pr.generation = 2;
+        pr.enqueued_by = Some("alice".into());
+        pr.enqueued_at = now() - 60;
+        let body = render(&pr, &test_pull(), None, Some(7), None, 0);
+        assert!(body.contains("**testing**"));
+        assert!(body.contains("Tested head `ccccccc`"));
+        assert!(body.contains("Run [#42](https://github.com/owner/repo/actions/runs/42)"));
+        assert!(body.contains("Attempt 2"));
+        assert!(body.contains("Enqueued by @alice"));
+    }
+
+    #[test]
+    fn status_candidate_explains_how_to_queue() {
+        let body = render(
+            &test_pr(State::Candidate),
+            &test_pull(),
+            None,
+            None,
+            None,
+            0,
+        );
+        assert!(body.contains("**candidate** — not queued"));
+        assert!(body.contains("Comment `@anastome enqueue` to queue it."));
+
+        let mut draft = test_pull();
+        draft.draft = true;
+        let body = render(&test_pr(State::Candidate), &draft, None, None, None, 0);
+        assert!(body.contains("PR is a draft"));
+    }
+
+    #[test]
+    fn status_excluded_names_the_label() {
+        let mut pull = test_pull();
+        pull.labels = vec![Label { name: "WIP".into() }];
+        let body = render(&test_pr(State::Excluded), &pull, None, None, None, 0);
+        assert!(body.contains("Excluded by label `wip`"));
+    }
+
+    #[test]
+    fn status_failed_offers_retry_and_a_watch() {
+        let mut pr = test_pr(State::Failed);
+        pr.tested_sha = Some("c".repeat(40));
+        pr.last_error = Some("required check `Nix Build` failed\n\nhint".into());
+        let watch = WatchRecord {
+            head_sha: "d".repeat(40),
+            requested_at: now() - 30,
+            dispatch_comment_id: None,
+        };
+        let body = render(&pr, &test_pull(), Some(&watch), None, None, 0);
+        assert!(body.contains("**failed**"));
+        assert!(body.contains("Last error: required check `Nix Build` failed hint"));
+        assert!(body.contains("Comment `@anastome enqueue` to retry."));
+        assert!(body.contains("User run in progress on `ddddddd`"));
+    }
+
+    #[test]
+    fn status_merged_uses_the_merge_commit() {
+        let mut pull = test_pull();
+        pull.merged = true;
+        pull.state = "closed".into();
+        pull.merge_commit_sha = Some("e".repeat(40));
+        let mut pr = test_pr(State::Merged);
+        pr.tested_sha = Some("c".repeat(40));
+        let body = render(&pr, &pull, None, None, None, 0);
+        assert!(body.contains("**merged** as `eeeeeee`"));
+    }
+
+    #[test]
+    fn status_auto_author_waits_for_capacity() {
+        let mut pull = test_pull();
+        pull.user.login = "serephus".into();
+        let body = render(&test_pr(State::Candidate), &pull, None, None, None, 20);
+        assert!(body.contains("The queue is full (20/20)"));
+    }
+
+    #[test]
+    fn ages_are_human_readable() {
+        assert_eq!(human_age(-5), "just now");
+        assert_eq!(human_age(2), "just now");
+        assert_eq!(human_age(30), "30s ago");
+        assert_eq!(human_age(120), "2m ago");
+        assert_eq!(human_age(7200), "2h ago");
+        assert_eq!(human_age(172_800), "2d ago");
     }
 }

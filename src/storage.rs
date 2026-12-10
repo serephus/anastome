@@ -346,6 +346,19 @@ impl Storage {
         Ok(best)
     }
 
+    /// Number of queued PRs on `base` that precede `number` in queue order.
+    /// Returns `None` when `number` is not itself queued.
+    pub fn queued_ahead(&self, repo_id: u64, base: &str, number: u64) -> Result<Option<usize>> {
+        let mut queued: Vec<(i64, u64)> = self
+            .list_prs(repo_id)?
+            .into_iter()
+            .filter(|(_, pr)| pr.base == base && pr.state == State::Queued.as_u8())
+            .map(|(number, pr)| (pr.enqueued_at, number))
+            .collect();
+        queued.sort_unstable();
+        Ok(queued.iter().position(|(_, queued)| *queued == number))
+    }
+
     pub fn active(&self, repo_id: u64, base: &str) -> Result<Option<u64>> {
         let txn = self.db.begin_read()?;
         let active = txn.open_table(ACTIVE)?;
@@ -1088,5 +1101,30 @@ mod tests {
 
         let (number, _) = storage.next_queued(1, "main").unwrap().unwrap();
         assert_eq!(number, 2);
+    }
+
+    #[test]
+    fn queued_position_matches_queue_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
+        let mut first = pr("main");
+        first.enqueued_at = 10;
+        first.state = State::Queued.as_u8();
+        let mut second = pr("main");
+        second.enqueued_at = 20;
+        second.state = State::Queued.as_u8();
+        let mut third = pr("main");
+        third.enqueued_at = 30;
+        third.state = State::Queued.as_u8();
+        storage.put_pr(1, 1, &first).unwrap();
+        storage.put_pr(1, 2, &second).unwrap();
+        storage.put_pr(1, 3, &third).unwrap();
+
+        assert_eq!(storage.queued_ahead(1, "main", 1).unwrap(), Some(0));
+        assert_eq!(storage.queued_ahead(1, "main", 2).unwrap(), Some(1));
+        assert_eq!(storage.queued_ahead(1, "main", 3).unwrap(), Some(2));
+        assert_eq!(storage.queued_ahead(1, "other", 1).unwrap(), None);
+        storage.put_pr(1, 4, &pr("main")).unwrap();
+        assert_eq!(storage.queued_ahead(1, "main", 4).unwrap(), None);
     }
 }

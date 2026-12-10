@@ -2,6 +2,7 @@
 pub enum Command {
     Enqueue,
     Run { rebase: bool },
+    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub enum Parsed {
 /// `@anastome enqueue`
 /// `@anastome run`
 /// `@anastome run --rebase`
+/// `@anastome status`
 pub fn parse(prefix: &str, body: &str) -> Parsed {
     let body = body.trim_start();
     let Some(rest) = strip_prefix_ci(body, prefix) else {
@@ -51,6 +53,13 @@ pub fn parse(prefix: &str, body: &str) -> Parsed {
             }
             Some(_) => Parsed::Unknown,
         },
+        "status" => {
+            if words.next().is_some() {
+                Parsed::Unknown
+            } else {
+                Parsed::Command(Command::Status)
+            }
+        }
         _ => Parsed::Unknown,
     }
 }
@@ -64,7 +73,7 @@ fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-pub const HELP: &str = "commands: `enqueue`, `run`, `run --rebase`";
+pub const HELP: &str = "commands: `enqueue`, `run`, `run --rebase`, `status`";
 
 #[cfg(test)]
 mod tests {
@@ -86,6 +95,10 @@ mod tests {
             parse(P, "@anastome run --rebase"),
             Parsed::Command(Command::Run { rebase: true })
         );
+        assert_eq!(
+            parse(P, " @ANASTOME  Status "),
+            Parsed::Command(Command::Status)
+        );
     }
 
     #[test]
@@ -100,6 +113,7 @@ mod tests {
         assert_eq!(parse(P, "@anastome enqueue --rebase"), Parsed::Unknown);
         assert_eq!(parse(P, "@anastome run --force"), Parsed::Unknown);
         assert_eq!(parse(P, "@anastome run --rebase now"), Parsed::Unknown);
+        assert_eq!(parse(P, "@anastome status now"), Parsed::Unknown);
         assert_eq!(parse(P, "@anastome dequeue"), Parsed::Unknown);
     }
 
