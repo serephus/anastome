@@ -64,12 +64,14 @@ async fn main() -> Result<()> {
         repos: RwLock::new(Vec::new()),
         configs: Default::default(),
         labels_ready: Default::default(),
+        discovery: Default::default(),
         lock: Default::default(),
     });
 
     // Discover every repository the App is installed on. Installing the App is
-    // the grant; `.github/anastome.yml` is the per-repo opt-in. Startup
-    // failures are retried by the tick.
+    // the grant; `.github/anastome.yml` is the per-repo opt-in. Discovery is
+    // expensive (one API call per installation), so the tick only retries it
+    // after a backoff, and installation webhooks trigger it directly.
     engine::discover_repos(&state).await;
 
     // A periodic tick repairs missed webhooks and advances in-flight attempts.
@@ -78,11 +80,12 @@ async fn main() -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_secs(45));
         loop {
             interval.tick().await;
+            engine::maybe_discover_repos(&tick_state).await;
             engine::reconcile_all(tick_state.clone()).await;
         }
     });
 
-    // Log the configs that loaded; missing repositories are retried by the tick.
+    // Log the configs that loaded; missing repositories are retried by discovery.
     {
         let specs = state.repos.read().await;
         for (id, config) in state.configs.read().await.iter() {

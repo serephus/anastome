@@ -845,6 +845,35 @@ pub fn error_status(err: &anyhow::Error) -> Option<u16> {
         })
 }
 
+/// Epoch seconds at which GitHub says the rate limit resets, if this error is
+/// a rate-limit rejection.
+///
+/// A bare `403` is not enough: it also means "resource not accessible by
+/// integration". Only a `403` whose message mentions the rate limit (or a
+/// `429`) is treated as throttling.
+pub fn error_rate_limit_reset(err: &anyhow::Error) -> Option<u64> {
+    rate_limit(err).and_then(|source| source.rate_limit_reset)
+}
+
+/// Whether the first GitHub API error in the chain is a rate-limit rejection.
+pub fn is_rate_limited(err: &anyhow::Error) -> bool {
+    rate_limit(err).is_some()
+}
+
+fn rate_limit(err: &anyhow::Error) -> Option<&octocrab::GitHubError> {
+    err.chain()
+        .find_map(|cause| match cause.downcast_ref::<octocrab::Error>() {
+            Some(octocrab::Error::GitHub { source, .. })
+                if source.status_code.as_u16() == 429
+                    || (source.status_code.as_u16() == 403
+                        && source.message.to_ascii_lowercase().contains("rate limit")) =>
+            {
+                Some(source.as_ref())
+            }
+            _ => None,
+        })
+}
+
 pub fn decode_content(content: &Content) -> Result<String> {
     if content.encoding != "base64" {
         bail!("unsupported content encoding {}", content.encoding);

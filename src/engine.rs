@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -13,13 +13,26 @@ use crate::git::{Git, RebaseOutcome};
 use crate::github::{
     CheckRun, CheckRunSpec, CheckRunUpdate, Github, MergeOutcome, PullRequest, decode_content,
 };
-use crate::github::{error_chain, error_status, redact_secrets};
+use crate::github::{
+    error_chain, error_rate_limit_reset, error_status, is_rate_limited, redact_secrets,
+};
 use crate::policy::PrSnapshot;
 use crate::storage::{
     DependencyRecord, MirrorRecord, PrRecord, RepoRecord, State, Storage, WatchRecord,
 };
 
 pub const TICK: Duration = Duration::from_secs(45);
+
+/// Re-list installations after a successful discovery. Installation webhooks
+/// are the primary signal; this is the fallback for a missed delivery.
+const DISCOVERY_REFRESH: Duration = Duration::from_secs(60 * 60);
+/// Retry a failed discovery on the tick with a modest backoff. Repeating the
+/// full listing every 45 s is what exhausts the installation rate limit.
+const DISCOVERY_RETRY: Duration = Duration::from_secs(5 * 60);
+/// GitHub reports a reset in whole seconds; wait a little past it.
+const RATE_LIMIT_MARGIN: Duration = Duration::from_secs(10);
+/// Cooldown when GitHub throttles without an `x-ratelimit-reset` header.
+const RATE_LIMIT_FALLBACK: Duration = Duration::from_secs(60);
 
 /// The required check run the App publishes on the tested head.
 pub const CHECK_NAME: &str = "anastome";
@@ -54,6 +67,40 @@ impl AppState {
     }
 }
 
+/// Discovery and GitHub rate-limit state. Both are process-wide: the service
+/// manages one App, and installation tokens normally share a limit.
+#[derive(Debug, Default)]
+pub struct Discovery {
+    /// Do not run another discovery before this instant.
+    retry_at: Option<Instant>,
+    /// GitHub explicitly throttled us until this instant.
+    rate_limited_until: Option<Instant>,
+}
+
+impl Discovery {
+    fn due(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn schedule(&mut self, delay: Duration) {
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    fn schedule_reset(&mut self, reset: Option<u64>) {
+        let until = reset
+            .and_then(epoch_instant)
+            .map(|at| at + RATE_LIMIT_MARGIN)
+            .unwrap_or_else(|| Instant::now() + RATE_LIMIT_FALLBACK);
+        self.rate_limited_until = Some(until);
+        self.retry_at = Some(until);
+    }
+}
+
+fn epoch_instant(epoch: u64) -> Option<Instant> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(Instant::now() + Duration::from_secs(epoch.saturating_sub(now)))
+}
+
 pub struct AppState {
     pub storage: Arc<Storage>,
     pub git: Arc<Git>,
@@ -64,6 +111,7 @@ pub struct AppState {
     pub configs: RwLock<HashMap<u64, RepoConfig>>,
     /// Repositories whose managed labels have already been created.
     pub labels_ready: Mutex<HashSet<(u64, String)>>,
+    pub discovery: Mutex<Discovery>,
     pub lock: Mutex<()>,
 }
 
@@ -120,7 +168,31 @@ async fn bootstrap_spec(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
 /// from the webhook; this covers a repository that was absent at startup.
 /// Discover repositories from the App installations. Installing the App is the
 /// grant; a valid `.github/anastome.yml` is the per-repo opt-in.
+///
+/// This lists every installation and every repository, so it is deliberately
+/// not part of the 45 s reconcile: doing that on each webhook drains the
+/// installation's API quota. It runs at startup, on installation webhooks,
+/// and as an hourly fallback.
 pub async fn discover_repos(state: &Arc<AppState>) {
+    let mut discovery = state.discovery.lock().await;
+    discover(state, &mut discovery).await;
+}
+
+/// Run discovery only when the previous pass is old enough, or when GitHub's
+/// rate limit has reset. Called by the periodic tick.
+pub async fn maybe_discover_repos(state: &Arc<AppState>) {
+    // If another task is already discovering, let it finish; the tick will
+    // pick up the result and this event can reconcile from the current state.
+    let Ok(mut discovery) = state.discovery.try_lock() else {
+        return;
+    };
+    if !discovery.due(Instant::now()) {
+        return;
+    }
+    discover(state, &mut discovery).await;
+}
+
+async fn discover(state: &Arc<AppState>, discovery: &mut Discovery) {
     let installations = match state.github.installations().await {
         Ok(installations) => installations,
         Err(err) => {
@@ -129,12 +201,15 @@ pub async fn discover_repos(state: &Arc<AppState>) {
                 error = %error_chain(&err),
                 "cannot list App installations"
             );
+            schedule_failure(discovery, &err);
             return;
         }
     };
 
     let mut installed = Vec::new();
     let mut complete = true;
+    let mut throttled = false;
+    let mut reset = None;
     for installation in installations {
         match state
             .github
@@ -162,6 +237,10 @@ pub async fn discover_repos(state: &Arc<AppState>) {
                     error = %error_chain(&err),
                     "cannot list installation repositories"
                 );
+                if is_rate_limited(&err) {
+                    throttled = true;
+                    reset = reset.max(error_rate_limit_reset(&err));
+                }
             }
         }
     }
@@ -192,6 +271,10 @@ pub async fn discover_repos(state: &Arc<AppState>) {
                     error = %error_chain(&err),
                     "no usable config; not managing"
                 );
+                if is_rate_limited(&err) {
+                    throttled = true;
+                    reset = reset.max(error_rate_limit_reset(&err));
+                }
             }
         }
     }
@@ -204,6 +287,24 @@ pub async fn discover_repos(state: &Arc<AppState>) {
         if repos.len() != before {
             info!("removed repositories that are no longer installed");
         }
+    }
+
+    if throttled {
+        discovery.schedule_reset(reset);
+    } else if complete {
+        discovery.schedule(DISCOVERY_REFRESH);
+    } else {
+        discovery.schedule(DISCOVERY_RETRY);
+    }
+}
+
+/// A failure without a parsed rate-limit reset still backs off, instead of
+/// retrying on every tick.
+fn schedule_failure(discovery: &mut Discovery, err: &anyhow::Error) {
+    if is_rate_limited(err) {
+        discovery.schedule_reset(error_rate_limit_reset(err));
+    } else {
+        discovery.schedule(DISCOVERY_RETRY);
     }
 }
 
@@ -333,7 +434,13 @@ pub async fn config_for(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig>
 }
 
 pub async fn reconcile_all(state: Arc<AppState>) {
-    discover_repos(&state).await;
+    if let Some(until) = state.discovery.lock().await.rate_limited_until
+        && Instant::now() < until
+    {
+        debug!("GitHub rate limit active; skipping reconcile");
+        return;
+    }
+
     let _guard = state.lock.lock().await;
     let specs = state.repos.read().await.clone();
     for spec in &specs {
@@ -344,8 +451,24 @@ pub async fn reconcile_all(state: Arc<AppState>) {
                 error = %error_chain(&err),
                 "reconcile failed"
             );
+            if note_rate_limit(&state, &err).await {
+                // The remaining repositories share the installation quota.
+                // Retrying now only produces more rejections.
+                break;
+            }
         }
     }
+}
+
+/// Record an explicit GitHub throttle so the next ticks skip API calls until
+/// the reset, instead of logging the same rejection every 45 s.
+async fn note_rate_limit(state: &AppState, err: &anyhow::Error) -> bool {
+    if !is_rate_limited(err) {
+        return false;
+    }
+    let mut discovery = state.discovery.lock().await;
+    discovery.schedule_reset(error_rate_limit_reset(err));
+    true
 }
 
 async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
@@ -3155,6 +3278,26 @@ fn format_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_backs_off_and_honours_rate_limit_reset() {
+        let mut discovery = Discovery::default();
+        assert!(discovery.due(Instant::now()));
+
+        discovery.schedule(DISCOVERY_REFRESH);
+        assert!(!discovery.due(Instant::now()));
+        assert!(discovery.due(Instant::now() + DISCOVERY_REFRESH));
+
+        // A reset in the past still waits the safety margin.
+        discovery.schedule_reset(Some(0));
+        assert!(!discovery.due(Instant::now()));
+        assert!(discovery.due(Instant::now() + RATE_LIMIT_MARGIN + Duration::from_secs(1)));
+
+        // A throttle without a reset header uses the fallback cooldown.
+        discovery.schedule_reset(None);
+        assert!(!discovery.due(Instant::now()));
+        assert!(discovery.due(Instant::now() + RATE_LIMIT_FALLBACK + Duration::from_secs(1)));
+    }
 
     fn check(name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
         CheckRun {

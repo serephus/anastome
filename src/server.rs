@@ -116,6 +116,14 @@ async fn webhook(
         // Adopt a recreated repository or a changed installation before routing
         // the event; otherwise the stale id is silently ignored.
         engine::adopt_webhook_repo(&state, &payload).await;
+
+        // Installing the App, or changing which repositories it can see, is
+        // the only webhook that changes the installation listing. Reconcile no
+        // longer rediscovers on every event: that burned the API quota.
+        if matches!(kind.as_str(), "installation" | "installation_repositories") {
+            engine::discover_repos(&state).await;
+        }
+
         if kind == "issue_comment" {
             if let Err(err) = engine::handle_comment(state, payload).await {
                 warn!(
