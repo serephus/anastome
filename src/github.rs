@@ -169,7 +169,7 @@ struct InstallationRepositories {
     repositories: Vec<Repository>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AccessToken {
     pub token: String,
 }
@@ -246,7 +246,7 @@ impl Github {
             let batch: InstallationRepositories = client
                 .get("/installation/repositories", Some(&params))
                 .await
-                .context("list installation repositories")?;
+                .with_context(|| format!("list repositories for installation {installation_id}"))?;
             let count = batch.repositories.len();
             out.extend(batch.repositories);
             if count < 100 || page >= 10 {
@@ -267,7 +267,7 @@ impl Github {
         let client = self
             .app
             .installation(InstallationId(installation_id))
-            .context("create installation client")?;
+            .with_context(|| format!("create client for installation {installation_id}"))?;
         clients.insert(installation_id, (client.clone(), Instant::now()));
         Ok(client)
     }
@@ -287,16 +287,19 @@ impl Github {
                 None::<&()>,
             )
             .await
-            .context("create installation token")?;
+            .with_context(|| {
+                format!("create installation token for installation {installation_id}")
+            })?;
         tokens.insert(installation_id, (token.token.clone(), Instant::now()));
         Ok(token.token)
     }
 
     pub async fn repo(&self, installation_id: u64, owner: &str, repo: &str) -> Result<Repository> {
         let client = self.client(installation_id).await?;
-        Ok(client
+        client
             .get(format!("/repos/{owner}/{repo}"), None::<&()>)
-            .await?)
+            .await
+            .with_context(|| format!("get repository {owner}/{repo}"))
     }
 
     pub async fn file(
@@ -310,12 +313,13 @@ impl Github {
         let client = self.client(installation_id).await?;
         let mut params = HashMap::new();
         params.insert("ref", reference);
-        Ok(client
+        client
             .get(
                 format!("/repos/{owner}/{repo}/contents/{path}"),
                 Some(&params),
             )
-            .await?)
+            .await
+            .with_context(|| format!("get {path}@{reference} from {owner}/{repo}"))
     }
 
     pub async fn pull(
@@ -326,9 +330,10 @@ impl Github {
         number: u64,
     ) -> Result<PullRequest> {
         let client = self.client(installation_id).await?;
-        Ok(client
+        client
             .get(format!("/repos/{owner}/{repo}/pulls/{number}"), None::<&()>)
-            .await?)
+            .await
+            .with_context(|| format!("get pull {owner}/{repo}#{number}"))
     }
 
     pub async fn open_pulls(
@@ -349,7 +354,8 @@ impl Github {
             params.insert("page", page.to_string());
             let batch: Vec<PullRequest> = client
                 .get(format!("/repos/{owner}/{repo}/pulls"), Some(&params))
-                .await?;
+                .await
+                .with_context(|| format!("list open pulls for {owner}/{repo} (base {base})"))?;
             let empty = batch.is_empty();
             pulls.extend(batch);
             if empty || pulls.len() >= 500 || page >= 5 {
@@ -373,7 +379,8 @@ impl Github {
                 format!("/repos/{owner}/{repo}/collaborators/{login}/permission"),
                 None::<&()>,
             )
-            .await?;
+            .await
+            .with_context(|| format!("get permission of {login} on {owner}/{repo}"))?;
         Ok(Role::from_github(
             &permission.permission,
             permission.role_name.as_deref(),
@@ -402,7 +409,9 @@ impl Github {
             // with an empty body for this endpoint. The run id is only a
             // convenience; the queue waits for checks on the tested SHA.
             Err(octocrab::Error::Json { .. }) => Ok(None),
-            Err(err) => Err(err.into()),
+            Err(err) => Err(anyhow::Error::new(err).context(format!(
+                "dispatch workflow {workflow} on {owner}/{repo}@{reference}"
+            ))),
         }
     }
 
@@ -414,12 +423,13 @@ impl Github {
         run_id: u64,
     ) -> Result<WorkflowRun> {
         let client = self.client(installation_id).await?;
-        Ok(client
+        client
             .get(
                 format!("/repos/{owner}/{repo}/actions/runs/{run_id}"),
                 None::<&()>,
             )
-            .await?)
+            .await
+            .with_context(|| format!("get workflow run {run_id} in {owner}/{repo}"))
     }
 
     pub async fn latest_run_for(
@@ -437,7 +447,10 @@ impl Github {
         params.insert("per_page", "20".to_owned());
         let page: RunsPage = client
             .get(format!("/repos/{owner}/{repo}/actions/runs"), Some(&params))
-            .await?;
+            .await
+            .with_context(|| {
+                format!("list workflow runs for {owner}/{repo}@{branch} ({head_sha})")
+            })?;
         Ok(page
             .workflow_runs
             .into_iter()
@@ -459,7 +472,8 @@ impl Github {
                 format!("/repos/{owner}/{repo}/commits/{sha}/check-runs"),
                 Some(&params),
             )
-            .await?;
+            .await
+            .with_context(|| format!("list check runs for {sha} in {owner}/{repo}"))?;
         Ok(checks.check_runs)
     }
 
@@ -473,14 +487,23 @@ impl Github {
             "name": run.name,
             "head_sha": run.head_sha,
             "status": "in_progress",
-            "output": { "title": run.title, "summary": run.summary },
+            "output": {
+                "title": redact_secrets(run.title),
+                "summary": redact_secrets(run.summary),
+            },
         });
         let created: CreatedCheckRun = client
             .post(
                 format!("/repos/{}/{}/check-runs", run.owner, run.repo),
                 Some(&body),
             )
-            .await?;
+            .await
+            .with_context(|| {
+                format!(
+                    "create check run {} on {} in {}/{}",
+                    run.name, run.head_sha, run.owner, run.repo
+                )
+            })?;
         Ok(created.id)
     }
 
@@ -492,7 +515,10 @@ impl Github {
         let client = self.client(installation_id).await?;
         let mut body = serde_json::json!({
             "status": run.status,
-            "output": { "title": run.title, "summary": run.summary },
+            "output": {
+                "title": redact_secrets(run.title),
+                "summary": redact_secrets(run.summary),
+            },
         });
         if let Some(conclusion) = run.conclusion {
             body["conclusion"] = serde_json::Value::String(conclusion.to_owned());
@@ -502,7 +528,10 @@ impl Github {
                 format!("/repos/{}/{}/check-runs/{}", run.owner, run.repo, run.id),
                 Some(&body),
             )
-            .await?;
+            .await
+            .with_context(|| {
+                format!("update check run {} in {}/{}", run.id, run.owner, run.repo)
+            })?;
         Ok(())
     }
 
@@ -537,10 +566,17 @@ impl Github {
                 let status = source.status_code.as_u16();
                 match status {
                     409 => Ok(MergeOutcome::HeadMoved),
-                    _ => Ok(MergeOutcome::Rejected {
+                    // A conflict is the author's to fix; anything else
+                    // (401/403/404/429/5xx) is infrastructure and must not
+                    // permanently fail the PR.
+                    405 | 422 => Ok(MergeOutcome::Rejected {
                         status,
                         message: source.message.clone(),
                     }),
+                    _ => Err(anyhow::anyhow!(
+                        "merge {owner}/{repo}#{number} failed (HTTP {status}): {}",
+                        source.message
+                    )),
                 }
             }
             Err(err) => Err(err.into()),
@@ -560,13 +596,14 @@ impl Github {
             id: u64,
         }
         let client = self.client(installation_id).await?;
-        let payload = serde_json::json!({ "body": body });
+        let payload = serde_json::json!({ "body": redact_secrets(body) });
         let comment: Comment = client
             .post(
                 format!("/repos/{owner}/{repo}/issues/{number}/comments"),
                 Some(&payload),
             )
-            .await?;
+            .await
+            .with_context(|| format!("comment on {owner}/{repo}#{number}"))?;
         Ok(comment.id)
     }
 
@@ -585,7 +622,7 @@ impl Github {
         if status.as_u16() == 404 || status.is_success() {
             return Ok(());
         }
-        bail!("delete comment failed: {status}");
+        bail!("delete comment {comment_id} in {owner}/{repo} failed ({status})");
     }
 }
 
@@ -601,6 +638,104 @@ pub fn verify_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
     };
     mac.update(body);
     mac.verify_slice(&expected).is_ok()
+}
+
+/// Render an error with its full causal chain.
+///
+/// `octocrab` renders every GitHub API failure as the single word `GitHub`,
+/// dropping the status code entirely; the API message only appears as the
+/// error's source. Expand those entries so a logged error says what GitHub
+/// actually rejected.
+pub fn error_chain(err: &anyhow::Error) -> String {
+    let mut rendered = String::new();
+    for cause in err.chain() {
+        if !rendered.is_empty() {
+            rendered.push_str(": ");
+        }
+        match cause.downcast_ref::<octocrab::Error>() {
+            Some(octocrab::Error::GitHub { source, .. }) => {
+                let status = source.status_code.as_u16();
+                rendered.push_str(&format!("GitHub API error (HTTP {status})"));
+                if matches!(status, 403 | 429)
+                    && let Some(reset) = source.rate_limit_reset
+                {
+                    rendered.push_str(&format!(", rate limit resets at {reset}"));
+                }
+            }
+            _ => rendered.push_str(&cause.to_string()),
+        }
+    }
+    redact_secrets(&rendered)
+}
+
+/// Mask credential-shaped substrings before text reaches a log or a comment.
+///
+/// Error messages should never contain a token, but this is the last line of
+/// defence: a future error path (for example one that embeds a command line or
+/// a URL) must not be able to publish credentials.
+pub(crate) fn redact_secrets(text: &str) -> String {
+    if text.contains("PRIVATE KEY") {
+        return "<redacted: possible private key material>".to_owned();
+    }
+
+    let mut text = text.to_owned();
+    // Values of these markers can contain spaces, so hide the rest of the line.
+    for marker in [
+        "http.extraheader=",
+        "GIT_CONFIG_VALUE_",
+        "GITHUB_TOKEN=",
+        "GH_TOKEN=",
+        "APP_PRIVATE_KEY=",
+        "WEBHOOK_SECRET=",
+    ] {
+        redact_after(&mut text, marker, |c| c == '\n' || c == '\r');
+    }
+    for marker in [
+        "AUTHORIZATION: basic ",
+        "authorization: basic ",
+        "Authorization: Bearer ",
+        "authorization: Bearer ",
+        "authorization: bearer ",
+        "Bearer ",
+        "bearer ",
+        "x-access-token:",
+    ] {
+        redact_after(&mut text, marker, |c| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']')
+        });
+    }
+    // GitHub tokens and JWTs: hide the run of token characters after the
+    // recognizable prefix.
+    for marker in ["ghs_", "ghu_", "gho_", "ghr_", "ghp_", "github_pat_", "eyJ"] {
+        redact_after(&mut text, marker, |c| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '=' | '/' | '+'))
+        });
+    }
+    text
+}
+
+fn redact_after(text: &mut String, marker: &str, stop: impl Fn(char) -> bool) {
+    let mut search = 0;
+    while let Some(relative) = text[search..].find(marker) {
+        let start = search + relative + marker.len();
+        let end = text[start..]
+            .find(&stop)
+            .map(|offset| start + offset)
+            .unwrap_or(text.len());
+        if end > start {
+            text.replace_range(start..end, "<redacted>");
+        }
+        search = start + "<redacted>".len();
+    }
+}
+
+/// HTTP status of the first GitHub API error in the chain, if any.
+pub fn error_status(err: &anyhow::Error) -> Option<u16> {
+    err.chain()
+        .find_map(|cause| match cause.downcast_ref::<octocrab::Error>() {
+            Some(octocrab::Error::GitHub { source, .. }) => Some(source.status_code.as_u16()),
+            _ => None,
+        })
 }
 
 pub fn decode_content(content: &Content) -> Result<String> {
@@ -636,6 +771,57 @@ mod tests {
         assert!(!verify_signature(secret, b"{}", &header));
         assert!(!verify_signature(secret, body, "sha256=00"));
         assert!(!verify_signature(secret, body, "nope"));
+    }
+
+    #[test]
+    fn renders_full_error_chain() {
+        let err = anyhow::anyhow!("boom")
+            .context("request failed")
+            .context("reconcile failed");
+        assert_eq!(error_chain(&err), "reconcile failed: request failed: boom");
+    }
+
+    #[test]
+    fn error_chain_never_prints_tokens() {
+        let err = anyhow::anyhow!("request failed with x-access-token:ghs_deadbeef");
+        assert!(!error_chain(&err).contains("ghs_deadbeef"));
+    }
+
+    #[test]
+    fn private_key_parse_errors_do_not_echo_the_key() {
+        let key =
+            "-----BEGIN PRIVATE KEY-----\ndo-not-log-this-material\n-----END PRIVATE KEY-----";
+        let err = match Github::new(1, key) {
+            Ok(_) => panic!("invalid key unexpectedly parsed"),
+            Err(err) => err,
+        };
+        assert!(!error_chain(&err).contains("do-not-log-this-material"));
+    }
+
+    #[test]
+    fn redacts_credentials_from_errors() {
+        let header = "push failed: http.extraheader=AUTHORIZATION: basic \
+                      eC1hY2Nlc3MtdG9rZW46Z2hzX2FiYw==\nremote: rejected";
+        let redacted = redact_secrets(header);
+        assert!(!redacted.contains("eC1hY2Nlc3MtdG9rZW46Z2hzX2FiYw"));
+        assert!(redacted.contains("<redacted>"));
+        assert!(redacted.contains("remote: rejected"));
+
+        let token = redact_secrets("auth x-access-token:ghs_deadbeef failed");
+        assert!(!token.contains("ghs_deadbeef"));
+
+        let jwt = redact_secrets("jwt eyJhbGciOiJSUzI1NiJ9.payload.sig expired");
+        assert!(!jwt.contains("eyJhbGciOiJSUzI1NiJ9"));
+
+        let key = redact_secrets("-----BEGIN PRIVATE KEY-----\nMIIE...");
+        assert_eq!(key, "<redacted: possible private key material>");
+
+        let env = redact_secrets("GH_TOKEN=ghp_deadbeef\nnext line");
+        assert!(!env.contains("ghp_deadbeef"));
+        assert!(env.contains("next line"));
+
+        let ordinary = "HTTP 403: Resource not accessible by integration";
+        assert_eq!(redact_secrets(ordinary), ordinary);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::commands::{self, Command, Parsed};
 use crate::config::{CONFIG_PATH, RepoConfig, Role};
@@ -13,6 +13,7 @@ use crate::git::{Git, RebaseOutcome};
 use crate::github::{
     CheckRun, CheckRunSpec, CheckRunUpdate, Github, MergeOutcome, PullRequest, decode_content,
 };
+use crate::github::{error_chain, error_status, redact_secrets};
 use crate::policy::PrSnapshot;
 use crate::storage::{PrRecord, RepoRecord, State, Storage, WatchRecord};
 
@@ -87,7 +88,11 @@ async fn bootstrap_spec(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
         )
         .context("persist repo")?;
     state.configs.write().await.insert(spec.repo_id, config);
-    info!(repo = %spec.full_name(), "repository bootstrapped");
+    info!(
+        repo = %spec.full_name(),
+        installation = spec.installation_id,
+        "repository bootstrapped"
+    );
     Ok(())
 }
 
@@ -100,7 +105,11 @@ pub async fn discover_repos(state: &Arc<AppState>) {
     let installations = match state.github.installations().await {
         Ok(installations) => installations,
         Err(err) => {
-            warn!(error = %err, "cannot list App installations");
+            warn!(
+                app_id = state.github.app_id(),
+                error = %error_chain(&err),
+                "cannot list App installations"
+            );
             return;
         }
     };
@@ -131,7 +140,7 @@ pub async fn discover_repos(state: &Arc<AppState>) {
                 complete = false;
                 warn!(
                     installation = installation.id,
-                    error = %err,
+                    error = %error_chain(&err),
                     "cannot list installation repositories"
                 );
             }
@@ -152,12 +161,16 @@ pub async fn discover_repos(state: &Arc<AppState>) {
                 if !repos.iter().any(|repo| repo.repo_id == spec.repo_id) {
                     repos.push(spec.clone());
                 }
-                info!(repo = %spec.full_name(), "repository discovered");
+                info!(
+                    repo = %spec.full_name(),
+                    installation = spec.installation_id,
+                    "repository discovered"
+                );
             }
             Err(err) => {
                 debug!(
                     repo = %spec.full_name(),
-                    error = %err,
+                    error = %error_chain(&err),
                     "no usable config; not managing"
                 );
             }
@@ -235,7 +248,12 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
             }
         }
         if let Err(err) = bootstrap_spec(state, &spec).await {
-            warn!(repo = %spec.full_name(), error = %err, "bootstrap after webhook failed");
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                error = %error_chain(&err),
+                "bootstrap after webhook failed"
+            );
         }
         return;
     }
@@ -256,12 +274,16 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
             if !repos.iter().any(|repo| repo.repo_id == spec.repo_id) {
                 repos.push(spec.clone());
             }
-            info!(repo = %spec.full_name(), "repository discovered from webhook");
+            info!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                "repository discovered from webhook"
+            );
         }
         Err(err) => {
             debug!(
                 repo = %spec.full_name(),
-                error = %err,
+                error = %error_chain(&err),
                 "no usable config; not managing"
             );
         }
@@ -278,9 +300,11 @@ pub async fn config_for(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig>
             CONFIG_PATH,
             &spec.default_branch,
         )
-        .await?;
+        .await
+        .with_context(|| format!("fetch {CONFIG_PATH} from {}", spec.full_name()))?;
     let yaml = decode_content(&content)?;
-    let config = RepoConfig::parse(&yaml)?;
+    let config = RepoConfig::parse(&yaml)
+        .with_context(|| format!("parse {CONFIG_PATH} of {}", spec.full_name()))?;
     state
         .configs
         .write()
@@ -295,7 +319,12 @@ pub async fn reconcile_all(state: Arc<AppState>) {
     let specs = state.repos.read().await.clone();
     for spec in &specs {
         if let Err(err) = reconcile_repo(&state, spec).await {
-            warn!(repo = %spec.full_name(), error = %err, "reconcile failed");
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                error = %error_chain(&err),
+                "reconcile failed"
+            );
         }
     }
 }
@@ -306,9 +335,18 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
     let mirror = state
         .git
         .ensure_mirror(&spec.owner, &spec.name, &token)
-        .await?;
-    state.git.fetch(&mirror, &token).await?;
-    let base_oid = state.git.remote_tip(&mirror, &config.base).await?;
+        .await
+        .with_context(|| format!("prepare mirror for {}", spec.full_name()))?;
+    state
+        .git
+        .fetch(&mirror, &token)
+        .await
+        .with_context(|| format!("fetch {}", spec.full_name()))?;
+    let base_oid = state
+        .git
+        .remote_tip(&mirror, &config.base)
+        .await
+        .with_context(|| format!("resolve {}/{}", spec.full_name(), config.base))?;
 
     let pulls = state
         .github
@@ -317,7 +355,13 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
 
     for pull in &pulls {
         if let Err(err) = reconcile_pull(state, spec, &config, &mirror, &base_oid, pull).await {
-            warn!(repo = %spec.full_name(), pr = pull.number, error = %err, "PR reconcile failed");
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                pr = pull.number,
+                error = %error_chain(&err),
+                "PR reconcile failed"
+            );
         }
     }
 
@@ -337,7 +381,7 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
             continue;
         }
         if let Err(err) = report_user_run(state, spec, &config, number, true).await {
-            warn!(repo = %spec.full_name(), pr = number, error = %err, "cannot close user-run watch");
+            warn!(repo = %spec.full_name(), pr = number, error = %error_chain(&err), "cannot close user-run watch");
         }
     }
 
@@ -353,7 +397,9 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
         }
     }
 
-    advance(state, spec, &config, &mirror).await
+    advance(state, spec, &config, &mirror)
+        .await
+        .with_context(|| format!("advance {} queue", spec.full_name()))
 }
 
 async fn reconcile_pull(
@@ -381,7 +427,13 @@ async fn reconcile_pull(
         match state.git.patch_id(mirror, base_oid, &pull.head.sha).await {
             Ok(patch) => patch,
             Err(err) => {
-                warn!(pr = pull.number, error = %err, "cannot compute patch-id");
+                warn!(
+                    repo = %spec.full_name(),
+                    installation = spec.installation_id,
+                    pr = pull.number,
+                    error = %error_chain(&err),
+                    "cannot compute patch-id"
+                );
                 existing
                     .as_ref()
                     .map(|pr| pr.patch_id.clone())
@@ -448,17 +500,13 @@ async fn reconcile_pull(
     if let Some(label) = excluded {
         if record.state()? != State::Excluded {
             state.storage.exclude(spec.repo_id, pull.number, now)?;
-            state
-                .github
-                .comment(
-                    spec.installation_id,
-                    &spec.owner,
-                    &spec.name,
-                    pull.number,
-                    &format!("anastome: excluded by label `{label}`."),
-                )
-                .await
-                .ok();
+            comment_best_effort(
+                state,
+                spec,
+                pull.number,
+                &format!("anastome: excluded by label `{label}`."),
+            )
+            .await;
         }
         return Ok(());
     }
@@ -486,7 +534,13 @@ async fn reconcile_pull(
             )
             .await
         {
-            warn!(pr = pull.number, error = %err, "cannot cancel check run");
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                pr = pull.number,
+                error = %error_chain(&err),
+                "cannot cancel check run"
+            );
         }
         if state_now != State::Candidate {
             state
@@ -545,7 +599,7 @@ async fn report_user_run(
     let Some(watch) = state.storage.get_watch(spec.repo_id, number)? else {
         return Ok(());
     };
-    let checks = state
+    let checks = match state
         .github
         .checks(
             spec.installation_id,
@@ -554,7 +608,19 @@ async fn report_user_run(
             &watch.head_sha,
         )
         .await
-        .unwrap_or_default();
+    {
+        Ok(checks) => checks,
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                sha = %watch.head_sha,
+                error = %error_chain(&err),
+                "cannot read checks for user run"
+            );
+            Vec::new()
+        }
+    };
     let all_done = config.ci.required_checks.iter().all(|name| {
         checks
             .iter()
@@ -592,7 +658,14 @@ async fn report_user_run(
             .delete_comment(spec.installation_id, &spec.owner, &spec.name, id)
             .await
     {
-        warn!(pr = number, comment = id, error = %err, "cannot delete dispatch comment");
+        warn!(
+            repo = %spec.full_name(),
+            installation = spec.installation_id,
+            pr = number,
+            comment = id,
+            error = %error_chain(&err),
+            "cannot delete dispatch comment"
+        );
     }
     state.storage.clear_watch(spec.repo_id, number)?;
     Ok(())
@@ -691,8 +764,18 @@ async fn fail_check(
     conclusion: &str,
     reason: &str,
 ) {
-    let Ok(Some(pr)) = state.storage.get_pr(spec.repo_id, number) else {
-        return;
+    let pr = match state.storage.get_pr(spec.repo_id, number) {
+        Ok(Some(pr)) => pr,
+        Ok(None) => return,
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                error = %error_chain(&err),
+                "cannot load PR to fail its check run"
+            );
+            return;
+        }
     };
     if let Err(err) = complete_check_run(
         state,
@@ -704,7 +787,13 @@ async fn fail_check(
     )
     .await
     {
-        warn!(pr = number, error = %err, "cannot complete check run");
+        warn!(
+            repo = %spec.full_name(),
+            installation = spec.installation_id,
+            pr = number,
+            error = %error_chain(&err),
+            "cannot complete check run"
+        );
     }
 }
 
@@ -744,14 +833,20 @@ async fn advance(
             .storage
             .get_pr(spec.repo_id, number)?
             .context("active PR disappeared")?;
-        return step(state, spec, config, mirror, number, pr).await;
+        return step(state, spec, config, mirror, number, pr)
+            .await
+            .with_context(|| format!("advance PR #{number}"));
     }
 
     let Some((number, pr)) = state.storage.next_queued(spec.repo_id, &config.base)? else {
         return Ok(());
     };
     let token = state.github.token(spec.installation_id).await?;
-    let base_oid = state.git.remote_tip(mirror, &config.base).await?;
+    let base_oid = state
+        .git
+        .remote_tip(mirror, &config.base)
+        .await
+        .with_context(|| format!("resolve base {} for PR #{number}", config.base))?;
 
     let head = pr.head_sha.clone();
     let outcome = match state
@@ -761,7 +856,13 @@ async fn advance(
     {
         Ok(outcome) => outcome,
         Err(err) => {
-            fail(state, spec, number, &format!("rebase failed: {err}")).await;
+            fail(
+                state,
+                spec,
+                number,
+                &format!("rebase failed: {}", error_chain(&err)),
+            )
+            .await;
             return Ok(());
         }
     };
@@ -777,7 +878,7 @@ async fn advance(
                     state,
                     spec,
                     number,
-                    &format!("cannot push the rebased branch: {err}"),
+                    &format!("cannot push the rebased branch: {}", error_chain(&err)),
                 )
                 .await;
                 return Ok(());
@@ -801,7 +902,9 @@ async fn advance(
         .storage
         .get_pr(spec.repo_id, number)?
         .context("PR disappeared")?;
-    step(state, spec, config, mirror, number, pr).await
+    step(state, spec, config, mirror, number, pr)
+        .await
+        .with_context(|| format!("advance PR #{number}"))
 }
 
 async fn step(
@@ -819,14 +922,17 @@ async fn step(
                 fail(state, spec, number, "attempt without tested_sha").await;
                 return Ok(());
             };
-            let base_oid = pr.base_oid.clone().unwrap_or_default();
+            let Some(base_oid) = pr.base_oid.clone() else {
+                fail(state, spec, number, "attempt without base_oid").await;
+                return Ok(());
+            };
             let summary = format!("Base tip `{base_oid}`; testing `{tested}`.");
             if let Err(err) = ensure_check_run(state, spec, number, &pr, &summary).await {
                 fail(
                     state,
                     spec,
                     number,
-                    &format!("cannot publish check run: {err}"),
+                    &format!("cannot publish check run: {}", error_chain(&err)),
                 )
                 .await;
                 return Ok(());
@@ -850,7 +956,7 @@ async fn step(
                             state,
                             spec,
                             number,
-                            &format!("cannot dispatch `{workflow}`: {err}"),
+                            &format!("cannot dispatch `{workflow}`: {}", dispatch_failure(&err)),
                         )
                         .await;
                         return Ok(());
@@ -908,9 +1014,18 @@ async fn step(
             let mirror = state
                 .git
                 .ensure_mirror(&spec.owner, &spec.name, &token)
-                .await?;
-            state.git.fetch(&mirror, &token).await?;
-            let tip = state.git.remote_tip(&mirror, &config.base).await?;
+                .await
+                .with_context(|| format!("prepare mirror for {}", spec.full_name()))?;
+            state
+                .git
+                .fetch(&mirror, &token)
+                .await
+                .with_context(|| format!("fetch {}", spec.full_name()))?;
+            let tip = state
+                .git
+                .remote_tip(&mirror, &config.base)
+                .await
+                .with_context(|| format!("resolve {}/{}", spec.full_name(), config.base))?;
             if tip != base_oid {
                 return requeue(state, spec, config, number, "base moved").await;
             }
@@ -928,7 +1043,7 @@ async fn step(
                     state,
                     spec,
                     number,
-                    &format!("cannot publish check run: {err}"),
+                    &format!("cannot publish check run: {}", error_chain(&err)),
                 )
                 .await;
                 return Ok(());
@@ -956,32 +1071,53 @@ async fn step(
                     )?;
                     // The merge commit is only on the remote until we fetch.
                     if let Err(err) = state.git.fetch(&mirror, &token).await {
-                        warn!(pr = number, error = %err, "post-merge fetch failed");
+                        warn!(
+                            repo = %spec.full_name(),
+                            installation = spec.installation_id,
+                            pr = number,
+                            error = %error_chain(&err),
+                            "post-merge fetch failed"
+                        );
                     }
                     let audit = state.git.audit_merge(&mirror, &sha, &base_oid).await;
                     if let Err(err) = &audit {
-                        warn!(pr = number, merge = %sha, error = %err, "I5 audit failed");
-                        state
-                            .github
-                            .comment(
-                                spec.installation_id,
-                                &spec.owner,
-                                &spec.name,
-                                number,
-                                &format!(
-                                    "anastome: **audit failed** for merge {sha}: {err}. \
-                                     The semi-linear invariant may have been violated."
-                                ),
-                            )
-                            .await
-                            .ok();
+                        error!(
+                            repo = %spec.full_name(),
+                            pr = number,
+                            merge = %sha,
+                            error = %error_chain(err),
+                            "I5 audit failed"
+                        );
+                        comment_best_effort(
+                            state,
+                            spec,
+                            number,
+                            &format!(
+                                "anastome: **audit failed** for merge {sha}: {}. \
+                                 The semi-linear invariant may have been violated.",
+                                error_chain(err)
+                            ),
+                        )
+                        .await;
                     }
 
-                    let checks = state
+                    let checks = match state
                         .github
                         .checks(spec.installation_id, &spec.owner, &spec.name, &tested)
                         .await
-                        .unwrap_or_default();
+                    {
+                        Ok(checks) => checks,
+                        Err(err) => {
+                            warn!(
+                                repo = %spec.full_name(),
+                                pr = number,
+                                sha = %tested,
+                                error = %error_chain(&err),
+                                "cannot read checks for the merge summary"
+                            );
+                            Vec::new()
+                        }
+                    };
                     let mut body = format!("anastome: merged as {sha} (tested head {tested}).");
                     if let Some(summary) = format_check_summary(&checks, &config.ci.required_checks)
                     {
@@ -992,11 +1128,7 @@ async fn step(
                         body.push_str("\n\nAudit: semi-linear shape verified.");
                     }
                     clear_status(state, spec, number).await;
-                    state
-                        .github
-                        .comment(spec.installation_id, &spec.owner, &spec.name, number, &body)
-                        .await
-                        .ok();
+                    comment_best_effort(state, spec, number, &body).await;
                     Ok(())
                 }
                 MergeOutcome::HeadMoved => requeue(state, spec, config, number, "head moved").await,
@@ -1006,13 +1138,14 @@ async fn step(
                     {
                         return requeue(state, spec, config, number, "base moved").await;
                     }
-                    fail(
-                        state,
-                        spec,
-                        number,
-                        &format!("merge rejected ({status}): {message}"),
-                    )
-                    .await;
+                    let reason = if message.is_empty() {
+                        format!("merge rejected by GitHub (HTTP {status}) without a message")
+                    } else if status == 0 {
+                        format!("merge rejected: {message}")
+                    } else {
+                        format!("merge rejected (HTTP {status}): {message}")
+                    };
+                    fail(state, spec, number, &reason).await;
                     Ok(())
                 }
             }
@@ -1038,7 +1171,13 @@ async fn requeue(
     if let Err(err) =
         complete_check_run(state, spec, &pr, "cancelled", "anastome: retesting", reason).await
     {
-        warn!(pr = number, error = %err, "cannot cancel check run");
+        warn!(
+            repo = %spec.full_name(),
+            installation = spec.installation_id,
+            pr = number,
+            error = %error_chain(&err),
+            "cannot cancel check run"
+        );
     }
     if pr.attempts + 1 >= config.limits.max_attempts {
         fail(
@@ -1090,6 +1229,35 @@ async fn post_status(
     Ok(id)
 }
 
+/// Post a comment that is useful but not essential to the transition. A failed
+/// API call is logged rather than silently dropped with `.ok()`.
+async fn comment_best_effort(state: &Arc<AppState>, spec: &RepoSpec, number: u64, body: &str) {
+    if let Err(err) = state
+        .github
+        .comment(spec.installation_id, &spec.owner, &spec.name, number, body)
+        .await
+    {
+        warn!(
+            repo = %spec.full_name(),
+            pr = number,
+            error = %error_chain(&err),
+            "cannot post comment"
+        );
+    }
+}
+
+const DISPATCH_HINT: &str = "Check that the workflow exists on the base branch, \
+is enabled, and declares a `workflow_dispatch:` trigger.";
+
+fn dispatch_failure(err: &anyhow::Error) -> String {
+    let mut reason = error_chain(err);
+    if matches!(error_status(err), Some(404 | 422)) {
+        reason.push_str("\n\n");
+        reason.push_str(DISPATCH_HINT);
+    }
+    reason
+}
+
 async fn clear_status(state: &Arc<AppState>, spec: &RepoSpec, number: u64) {
     match state.storage.take_comment_ids(spec.repo_id, number) {
         Ok(ids) => {
@@ -1099,11 +1267,24 @@ async fn clear_status(state: &Arc<AppState>, spec: &RepoSpec, number: u64) {
                     .delete_comment(spec.installation_id, &spec.owner, &spec.name, id)
                     .await
                 {
-                    warn!(pr = number, comment = id, error = %err, "cannot delete status comment");
+                    warn!(
+                        repo = %spec.full_name(),
+                        pr = number,
+                        comment = id,
+                        error = %error_chain(&err),
+                        "cannot delete status comment"
+                    );
                 }
             }
         }
-        Err(err) => warn!(pr = number, error = %err, "cannot take status comments"),
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                error = %error_chain(&err),
+                "cannot take status comments"
+            )
+        }
     }
 }
 
@@ -1118,26 +1299,33 @@ async fn fail_with_detail(
     reason: &str,
     detail: Option<&str>,
 ) {
-    let _ = state.storage.finish_attempt(
+    // Reasons can contain GitHub's API message or git stderr. Mask anything
+    // credential-shaped before it is stored, published as a check, or posted.
+    let reason = redact_secrets(reason);
+    let detail = detail.map(redact_secrets);
+    if let Err(err) = state.storage.finish_attempt(
         spec.repo_id,
         number,
         State::Failed,
-        Some(reason),
-        Some(reason),
+        Some(&reason),
+        Some(&reason),
         now(),
-    );
-    fail_check(state, spec, number, "failure", reason).await;
+    ) {
+        warn!(
+            repo = %spec.full_name(),
+            pr = number,
+            error = %error_chain(&err),
+            "cannot record failed attempt"
+        );
+    }
+    fail_check(state, spec, number, "failure", &reason).await;
     let mut body = format!("anastome: {reason}");
-    if let Some(detail) = detail {
+    if let Some(detail) = &detail {
         body.push_str("\n\n");
         body.push_str(detail);
     }
     clear_status(state, spec, number).await;
-    state
-        .github
-        .comment(spec.installation_id, &spec.owner, &spec.name, number, &body)
-        .await
-        .ok();
+    comment_best_effort(state, spec, number, &body).await;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1236,13 +1424,20 @@ pub async fn handle_comment(state: Arc<AppState>, payload: Value) -> Result<()> 
     let Some(spec) = spec else {
         return Ok(());
     };
-    let config = config_for(&state, &spec).await?;
+    let config = config_for(&state, &spec)
+        .await
+        .with_context(|| format!("load config for {} PR #{number}", spec.full_name()))?;
 
     // A command may arrive before the first reconcile has tracked the PR.
-    if state.storage.get_pr(spec.repo_id, number)?.is_none() {
+    if state
+        .storage
+        .get_pr(spec.repo_id, number)
+        .with_context(|| format!("load PR #{number} for {}", spec.full_name()))?
+        .is_none()
+    {
         let _guard = state.lock.lock().await;
         if let Err(err) = reconcile_repo(&state, &spec).await {
-            warn!(repo = %spec.full_name(), pr = number, error = %err, "pre-command reconcile failed");
+            warn!(repo = %spec.full_name(), pr = number, error = %error_chain(&err), "pre-command reconcile failed");
         }
     }
 
@@ -1290,17 +1485,13 @@ pub async fn handle_comment(state: Arc<AppState>, payload: Value) -> Result<()> 
             )
             .await;
             if let Err(err) = &result {
-                state
-                    .github
-                    .comment(
-                        spec.installation_id,
-                        &spec.owner,
-                        &spec.name,
-                        number,
-                        &format!("anastome: command failed: {err}"),
-                    )
-                    .await
-                    .ok();
+                comment_best_effort(
+                    &state,
+                    &spec,
+                    number,
+                    &format!("anastome: command failed: {}", error_chain(err)),
+                )
+                .await;
             }
             result
         }
@@ -1321,17 +1512,13 @@ async fn run_command(
         .pull(spec.installation_id, &spec.owner, &spec.name, number)
         .await?;
     if pull.merged || !pull.state.eq_ignore_ascii_case("open") {
-        state
-            .github
-            .comment(
-                spec.installation_id,
-                &spec.owner,
-                &spec.name,
-                number,
-                "anastome: this PR is already merged or closed.",
-            )
-            .await
-            .ok();
+        comment_best_effort(
+            &state,
+            spec,
+            number,
+            "anastome: this PR is already merged or closed.",
+        )
+        .await;
         return Ok(());
     }
     let is_author = pull.user.login.eq_ignore_ascii_case(login);
@@ -1375,9 +1562,30 @@ async fn run_command(
         .await
     {
         Ok(role) => role,
+        // 404 means the user has no access at all; that is a normal answer.
+        Err(err) if error_status(&err) == Some(404) => None,
         Err(err) => {
-            warn!(pr = number, user = login, error = %err, "permission lookup failed");
-            None
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                user = login,
+                error = %error_chain(&err),
+                "permission lookup failed"
+            );
+            // Fail closed, but do not claim the user lacks access when the
+            // lookup itself failed.
+            comment_best_effort(
+                &state,
+                spec,
+                number,
+                &format!(
+                    "anastome: couldn't verify your permission with GitHub ({}); \
+                     try again later. No command was run.",
+                    error_chain(&err)
+                ),
+            )
+            .await;
+            return Ok(());
         }
     };
 
@@ -1415,13 +1623,23 @@ async fn run_command(
             let mirror = state
                 .git
                 .ensure_mirror(&spec.owner, &spec.name, &token)
-                .await?;
-            state.git.fetch(&mirror, &token).await?;
-            let base_oid = state.git.remote_tip(&mirror, &config.base).await?;
+                .await
+                .with_context(|| format!("prepare mirror for {}", spec.full_name()))?;
+            state
+                .git
+                .fetch(&mirror, &token)
+                .await
+                .with_context(|| format!("fetch {}", spec.full_name()))?;
+            let base_oid = state
+                .git
+                .remote_tip(&mirror, &config.base)
+                .await
+                .with_context(|| format!("resolve {}/{}", spec.full_name(), config.base))?;
             let patch = state
                 .git
                 .patch_id(&mirror, &base_oid, &pull.head.sha)
-                .await?;
+                .await
+                .with_context(|| format!("compute patch-id for PR #{number}"))?;
             state.storage.set_head(
                 spec.repo_id,
                 number,
@@ -1480,15 +1698,25 @@ async fn run_command(
             let mirror = state
                 .git
                 .ensure_mirror(&spec.owner, &spec.name, &token)
-                .await?;
-            state.git.fetch(&mirror, &token).await?;
+                .await
+                .with_context(|| format!("prepare mirror for {}", spec.full_name()))?;
+            state
+                .git
+                .fetch(&mirror, &token)
+                .await
+                .with_context(|| format!("fetch {}", spec.full_name()))?;
             let mut head = pull.head.sha.clone();
             if rebase {
-                let base_oid = state.git.remote_tip(&mirror, &config.base).await?;
+                let base_oid = state
+                    .git
+                    .remote_tip(&mirror, &config.base)
+                    .await
+                    .with_context(|| format!("resolve {}/{}", spec.full_name(), config.base))?;
                 match state
                     .git
                     .rebase_onto(&mirror, &head, &base_oid, &config.committer)
-                    .await?
+                    .await
+                    .with_context(|| format!("rebase PR #{number} onto {base_oid}"))?
                 {
                     RebaseOutcome::UpToDate => {}
                     RebaseOutcome::Rewritten(sha) => {
@@ -1496,7 +1724,8 @@ async fn run_command(
                         state
                             .git
                             .push_lease(&mirror, &token, &branch, &head, &sha)
-                            .await?;
+                            .await
+                            .with_context(|| format!("push rebased PR #{number} to `{branch}`"))?;
                         head = sha;
                     }
                     RebaseOutcome::Conflict => {
@@ -1528,18 +1757,41 @@ async fn run_command(
                 }
             }
             let mut run_id = None;
+            let reference = pull.head.r#ref.clone().unwrap_or_default();
             for workflow in &config.ci.workflows {
-                run_id = state
+                match state
                     .github
                     .dispatch(
                         spec.installation_id,
                         &spec.owner,
                         &spec.name,
                         workflow,
-                        &pull.head.r#ref.clone().unwrap_or_default(),
+                        &reference,
                     )
-                    .await?
-                    .or(run_id);
+                    .await
+                {
+                    Ok(id) => run_id = id.or(run_id),
+                    Err(err) => {
+                        warn!(
+                            repo = %spec.full_name(),
+                            pr = number,
+                            workflow = %workflow,
+                            error = %error_chain(&err),
+                            "cannot dispatch user run"
+                        );
+                        comment_best_effort(
+                            &state,
+                            spec,
+                            number,
+                            &format!(
+                                "anastome: cannot dispatch `{workflow}`: {}",
+                                dispatch_failure(&err)
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
             }
             state
                 .storage

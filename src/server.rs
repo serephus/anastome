@@ -8,10 +8,11 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use serde_json::Value;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::engine::{self, AppState};
 use crate::github;
+use crate::github::error_chain;
 use crate::storage::EventRecord;
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -27,33 +28,58 @@ async fn webhook(
     headers: HeaderMap,
     body: Bytes,
 ) -> StatusCode {
+    let delivery = headers
+        .get("x-github-delivery")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let kind = headers
+        .get("x-github-event")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
     let Some(signature) = headers
         .get("x-hub-signature-256")
         .and_then(|value| value.to_str().ok())
     else {
+        warn!(
+            delivery = delivery.as_deref().unwrap_or("-"),
+            event = kind.as_deref().unwrap_or("-"),
+            "webhook rejected: missing x-hub-signature-256 header"
+        );
         return StatusCode::UNAUTHORIZED;
     };
     if !github::verify_signature(&state.webhook_secret, &body, signature) {
+        warn!(
+            delivery = delivery.as_deref().unwrap_or("-"),
+            event = kind.as_deref().unwrap_or("-"),
+            "webhook rejected: signature mismatch (check WEBHOOK_SECRET)"
+        );
         return StatusCode::UNAUTHORIZED;
     }
 
-    let Some(kind) = headers
-        .get("x-github-event")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-    else {
+    let Some(kind) = kind else {
+        warn!(
+            delivery = delivery.as_deref().unwrap_or("-"),
+            "webhook rejected: missing x-github-event header"
+        );
         return StatusCode::BAD_REQUEST;
     };
-    let Some(delivery) = headers
-        .get("x-github-delivery")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-    else {
+    let Some(delivery) = delivery else {
+        warn!(event = %kind, "webhook rejected: missing x-github-delivery header");
         return StatusCode::BAD_REQUEST;
     };
 
-    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-        return StatusCode::BAD_REQUEST;
+    let payload = match serde_json::from_slice::<Value>(&body) {
+        Ok(payload) => payload,
+        Err(err) => {
+            warn!(
+                delivery = %delivery,
+                event = %kind,
+                error = %err,
+                "webhook rejected: body is not valid JSON"
+            );
+            return StatusCode::BAD_REQUEST;
+        }
     };
     let repo_id = payload
         .pointer("/repository/id")
@@ -68,14 +94,23 @@ async fn webhook(
     };
     match state.storage.insert_event(&delivery, record) {
         Ok(true) => {}
-        Ok(false) => return StatusCode::ACCEPTED,
+        Ok(false) => {
+            debug!(delivery = %delivery, event = %kind, "webhook delivery already seen");
+            return StatusCode::ACCEPTED;
+        }
         Err(err) => {
-            warn!(error = %err, "cannot record webhook delivery");
+            warn!(
+                delivery = %delivery,
+                event = %kind,
+                repo_id,
+                error = %error_chain(&err),
+                "cannot record webhook delivery"
+            );
             return StatusCode::INTERNAL_SERVER_ERROR;
         }
     }
 
-    info!(kind = %kind, delivery = %delivery, "webhook accepted");
+    info!(kind = %kind, delivery = %delivery, repo_id, "webhook accepted");
     let state = state.clone();
     tokio::spawn(async move {
         // Adopt a recreated repository or a changed installation before routing
@@ -83,7 +118,11 @@ async fn webhook(
         engine::adopt_webhook_repo(&state, &payload).await;
         if kind == "issue_comment" {
             if let Err(err) = engine::handle_comment(state, payload).await {
-                warn!(error = %err, "command handling failed");
+                warn!(
+                    delivery = %delivery,
+                    error = %error_chain(&err),
+                    "command handling failed"
+                );
             }
         } else {
             engine::reconcile_all(state).await;

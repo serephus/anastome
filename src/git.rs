@@ -9,6 +9,7 @@ use tokio::process::Command;
 use tracing::warn;
 
 use crate::config::CommitterConfig;
+use crate::github::redact_secrets;
 
 pub struct Git {
     root: PathBuf,
@@ -57,13 +58,14 @@ impl Git {
         }
         let url = format!("https://github.com/{owner}/{name}.git");
         let mut cmd = Command::new("git");
-        cmd.arg("-c")
-            .arg(format!("http.extraheader={}", auth_header(token)))
-            .args(["clone", "--bare", "--no-single-branch"])
+        cmd.args(["clone", "--bare", "--no-single-branch"])
             .arg(&url)
             .arg(&path)
             .env("GIT_TERMINAL_PROMPT", "0");
-        run(cmd).await?;
+        auth_env(&mut cmd, token);
+        run(cmd)
+            .await
+            .with_context(|| format!("clone {url} into {}", path.display()))?;
         Ok(path)
     }
 
@@ -77,6 +79,7 @@ impl Git {
             ])
             .status()
             .await
+            .context("fetch origin")
     }
 
     pub async fn remote_tip(&self, mirror: &Path, base: &str) -> Result<String> {
@@ -84,6 +87,7 @@ impl Git {
             .args(["rev-parse", &format!("refs/remotes/origin/{base}")])
             .str()
             .await
+            .with_context(|| format!("resolve origin/{base}"))
     }
 
     pub async fn merge_base(&self, mirror: &Path, a: &str, b: &str) -> Result<String> {
@@ -109,7 +113,8 @@ impl Git {
             .arg(&worktree)
             .arg(head)
             .status()
-            .await;
+            .await
+            .with_context(|| format!("create worktree for {head}"));
         if let Err(err) = add {
             let _ = self.remove_worktree(mirror, &worktree).await;
             return Err(err);
@@ -145,7 +150,7 @@ impl Git {
             .await?;
         if !rebase.status.success() {
             warn!(
-                stderr = %String::from_utf8_lossy(&rebase.stderr),
+                stderr = %redact_secrets(&String::from_utf8_lossy(&rebase.stderr)),
                 "git rebase failed"
             );
             return Ok(RebaseOutcome::Conflict);
@@ -191,6 +196,7 @@ impl Git {
             ])
             .status()
             .await
+            .with_context(|| format!("push {new_sha} to {branch}"))
     }
 
     /// Stable identity of the diff introduced by the PR.
@@ -296,21 +302,36 @@ impl Git {
         let mut cmd = Command::new("git");
         cmd.current_dir(cwd)
             .kill_on_drop(true)
-            .arg("-c")
-            .arg(format!("http.extraheader={}", auth_header(token)))
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        auth_env(&mut cmd, token);
         GitCmd { cmd }
     }
 
     async fn remove_worktree(&self, mirror: &Path, worktree: &Path) -> Result<()> {
-        let _ = self
+        if let Ok(output) = self
             .local(mirror)
             .args(["worktree", "remove", "--force"])
             .arg(worktree)
             .out()
-            .await;
-        let _ = self.local(mirror).args(["worktree", "prune"]).out().await;
+            .await
+            && !output.status.success()
+        {
+            warn!(
+                worktree = %worktree.display(),
+                stderr = %redact_secrets(&String::from_utf8_lossy(&output.stderr)),
+                "cannot remove worktree"
+            );
+        }
+        if let Ok(output) = self.local(mirror).args(["worktree", "prune"]).out().await
+            && !output.status.success()
+        {
+            warn!(
+                worktree = %worktree.display(),
+                stderr = %redact_secrets(&String::from_utf8_lossy(&output.stderr)),
+                "cannot prune worktrees"
+            );
+        }
         Ok(())
     }
 }
@@ -388,6 +409,17 @@ async fn run(mut cmd: Command) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Pass the installation token as an environment-only git config entry.
+///
+/// `git -c http.extraheader=...` would put the credential in the process
+/// argument list, which is visible to other local users. `GIT_CONFIG_*` is
+/// inherited by git's remote helpers without exposing it in `ps`.
+fn auth_env(cmd: &mut Command, token: &str) {
+    cmd.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "http.extraheader")
+        .env("GIT_CONFIG_VALUE_0", auth_header(token));
 }
 
 fn auth_header(token: &str) -> String {
