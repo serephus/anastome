@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
         ),
         repos: RwLock::new(Vec::new()),
         configs: Default::default(),
+        labels_ready: Default::default(),
         lock: Default::default(),
     });
 

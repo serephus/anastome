@@ -652,6 +652,85 @@ impl Github {
         }
         bail!("delete comment {comment_id} in {owner}/{repo} failed ({status})");
     }
+
+    /// Create a repository label. An existing label (HTTP 422) is fine: the
+    /// managed labels are created lazily and may already exist.
+    pub async fn ensure_label(
+        &self,
+        installation_id: u64,
+        owner: &str,
+        repo: &str,
+        name: &str,
+        color: &str,
+        description: &str,
+    ) -> Result<()> {
+        let client = self.client(installation_id).await?;
+        let payload = serde_json::json!({
+            "name": name,
+            "color": color,
+            "description": description,
+        });
+        let response = client
+            ._post(
+                format!("https://api.github.com/repos/{owner}/{repo}/labels"),
+                Some(&payload),
+            )
+            .await
+            .with_context(|| format!("create label `{name}` on {owner}/{repo}"))?;
+        let status = response.status();
+        if status.is_success() || status.as_u16() == 422 {
+            return Ok(());
+        }
+        bail!("create label `{name}` on {owner}/{repo} failed ({status})");
+    }
+
+    pub async fn add_labels(
+        &self,
+        installation_id: u64,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<()> {
+        let client = self.client(installation_id).await?;
+        let payload = serde_json::json!({ "labels": labels });
+        let response = client
+            ._post(
+                format!("https://api.github.com/repos/{owner}/{repo}/issues/{number}/labels"),
+                Some(&payload),
+            )
+            .await
+            .with_context(|| format!("add labels to {owner}/{repo}#{number}"))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        bail!(
+            "add labels {} to {owner}/{repo}#{number} failed ({status})",
+            labels.join(", ")
+        );
+    }
+
+    /// Remove a label from an issue. A label that is not present (HTTP 404) is
+    /// already in the desired state.
+    pub async fn remove_label(
+        &self,
+        installation_id: u64,
+        owner: &str,
+        repo: &str,
+        number: u64,
+        label: &str,
+    ) -> Result<()> {
+        let client = self.client(installation_id).await?;
+        let url =
+            format!("https://api.github.com/repos/{owner}/{repo}/issues/{number}/labels/{label}");
+        let response = client._delete(url, None::<&()>).await?;
+        let status = response.status();
+        if status.as_u16() == 404 || status.is_success() {
+            return Ok(());
+        }
+        bail!("remove label `{label}` from {owner}/{repo}#{number} failed ({status})");
+    }
 }
 
 pub fn verify_signature(secret: &[u8], body: &[u8], header: &str) -> bool {

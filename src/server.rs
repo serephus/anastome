@@ -124,7 +124,21 @@ async fn webhook(
                     "command handling failed"
                 );
             }
-        } else {
+            return;
+        }
+
+        let action = payload["action"].as_str().unwrap_or_default();
+        if kind == "pull_request" && action == "closed" {
+            engine::handle_closed(state.clone(), &payload).await;
+        }
+
+        // Adding or removing a label emits `pull_request labeled/unlabeled`.
+        // Repainting our own labels must not start another full reconcile; the
+        // sync that caused the event is already idempotent.
+        let own_label_change = kind == "pull_request"
+            && matches!(action, "labeled" | "unlabeled")
+            && payload["sender"]["login"].as_str() == Some(state.bot_login.as_str());
+        if !own_label_change {
             engine::reconcile_all(state).await;
         }
     });

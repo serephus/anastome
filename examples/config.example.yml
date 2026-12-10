@@ -19,6 +19,12 @@ enqueue:
     - no-anastome
     - wip
 
+# Advisory labels kept in sync with each PR's queue state:
+# <prefix>-queue, <prefix>-checks, <prefix>-failed, <prefix>-merged.
+labels:
+  enabled: true
+  prefix: anastome
+
 # The queue is fixed to semi-linear: rewrite the PR head onto the base tip,
 # test it, then merge it with a merge commit.
 
