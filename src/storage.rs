@@ -15,6 +15,7 @@ const ATTEMPTS: TableDefinition<AttemptKey, AttemptRecord> = TableDefinition::ne
 const EVENTS: TableDefinition<&str, EventRecord> = TableDefinition::new("events");
 const WATCHES: TableDefinition<PrKey, WatchRecord> = TableDefinition::new("run_watches");
 const COMMENTS: TableDefinition<PrKey, CommentIds> = TableDefinition::new("comments");
+const MIRRORS: TableDefinition<MirrorKey, MirrorRecord> = TableDefinition::new("check_mirrors");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -151,6 +152,25 @@ pub struct AttemptRecord {
     pub finished_at: Option<i64>,
 }
 
+/// A check run anastome publishes on the tested head so that a reported check
+/// is visible in the pull request's checks section. GitHub hides job checks
+/// produced by `workflow_dispatch` there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Key, Value)]
+pub struct MirrorKey {
+    pub repo_id: u64,
+    pub number: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Value)]
+pub struct MirrorRecord {
+    pub id: u64,
+    pub sha: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+}
+
 #[derive(Debug, Clone, Value)]
 pub struct EventRecord {
     pub repo_id: u64,
@@ -232,6 +252,7 @@ impl Storage {
             txn.open_table(EVENTS)?;
             txn.open_table(WATCHES)?;
             txn.open_table(COMMENTS)?;
+            txn.open_table(MIRRORS)?;
         }
         txn.commit()?;
         Ok(())
@@ -764,6 +785,63 @@ impl Storage {
         Ok(())
     }
 
+    pub fn put_mirror(
+        &self,
+        repo_id: u64,
+        number: u64,
+        name: &str,
+        record: &MirrorRecord,
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut mirrors = txn.open_table(MIRRORS)?;
+            mirrors.insert(
+                MirrorKey {
+                    repo_id,
+                    number,
+                    name: name.to_owned(),
+                },
+                record.clone(),
+            )?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn list_mirrors(&self, repo_id: u64, number: u64) -> Result<Vec<(String, MirrorRecord)>> {
+        let txn = self.db.begin_read()?;
+        let mirrors = txn.open_table(MIRRORS)?;
+        let start = MirrorKey {
+            repo_id,
+            number,
+            name: String::new(),
+        };
+        let mut out = Vec::new();
+        for entry in mirrors.range(start..)? {
+            let (key, record) = entry?;
+            let key = key.value();
+            if key.repo_id != repo_id || key.number != number {
+                break;
+            }
+            out.push((key.name, record.value()));
+        }
+        Ok(out)
+    }
+
+    pub fn remove_mirror(&self, repo_id: u64, number: u64, name: &str) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut mirrors = txn.open_table(MIRRORS)?;
+            mirrors.remove(&MirrorKey {
+                repo_id,
+                number,
+                name: name.to_owned(),
+            })?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     pub fn add_comment_id(&self, repo_id: u64, number: u64, id: u64) -> Result<()> {
         let txn = self.db.begin_write()?;
         {
@@ -830,6 +908,29 @@ mod tests {
             last_error: None,
             updated_at: now(),
         }
+    }
+
+    #[test]
+    fn mirror_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
+        let record = MirrorRecord {
+            id: 7,
+            sha: "a".repeat(40),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            details_url: Some("https://example.test/job/1".into()),
+        };
+        storage.put_mirror(1, 2, "Nix Build", &record).unwrap();
+        let mirrors = storage.list_mirrors(1, 2).unwrap();
+        assert_eq!(mirrors.len(), 1);
+        assert_eq!(mirrors[0].0, "Nix Build");
+        assert_eq!(mirrors[0].1.id, 7);
+        assert_eq!(mirrors[0].1.conclusion.as_deref(), Some("success"));
+
+        assert!(storage.list_mirrors(9, 9).unwrap().is_empty());
+        storage.remove_mirror(1, 2, "Nix Build").unwrap();
+        assert!(storage.list_mirrors(1, 2).unwrap().is_empty());
     }
 
     #[test]
