@@ -15,7 +15,9 @@ use crate::github::{
 };
 use crate::github::{error_chain, error_status, redact_secrets};
 use crate::policy::PrSnapshot;
-use crate::storage::{MirrorRecord, PrRecord, RepoRecord, State, Storage, WatchRecord};
+use crate::storage::{
+    DependencyRecord, MirrorRecord, PrRecord, RepoRecord, State, Storage, WatchRecord,
+};
 
 pub const TICK: Duration = Duration::from_secs(45);
 
@@ -426,9 +428,16 @@ async fn reconcile_pull(
 
     // Forks cannot be rebased or dispatched; track them as candidates only.
     let same_repo = snapshot.head_repo_full_name.as_deref() == Some(&spec.full_name());
+    // A dependent PR's diff can shrink when the PR it waits for lands, even
+    // though its own head did not move. Do not reuse the cached patch-id in
+    // that case; the base-relative diff is what CI will test.
+    let has_dependency = state
+        .storage
+        .get_dependency(spec.repo_id, pull.number)?
+        .is_some();
     let cached = existing
         .as_ref()
-        .filter(|pr| pr.head_sha == pull.head.sha && !pr.patch_id.is_empty())
+        .filter(|pr| !has_dependency && pr.head_sha == pull.head.sha && !pr.patch_id.is_empty())
         .map(|pr| pr.patch_id.clone());
     let patch = if let Some(patch) = cached {
         patch
@@ -460,6 +469,21 @@ async fn reconcile_pull(
         .as_ref()
         .map(|pr| pr.patch_id != patch)
         .unwrap_or(true);
+    // Only the author moving the branch is a patch change for I7. A base
+    // advance (for example a dependency landing) changes the patch-id without
+    // changing the head; that must not void a manual enqueue.
+    let head_changed = existing
+        .as_ref()
+        .is_some_and(|pr| pr.head_sha != pull.head.sha);
+    // The bot rebases a dependent branch in place. That push changes both the
+    // head and the base-relative diff (the landed dependency's commits are
+    // dropped as patch-equivalent), but it is not an author push and must not
+    // abort the attempt it belongs to.
+    let bot_rebased = head_changed
+        && existing.as_ref().is_some_and(|pr| {
+            pr.tested_sha.as_deref() == Some(pull.head.sha.as_str())
+                && pr.state().is_ok_and(|state| state.is_active())
+        });
 
     let mut record = existing.clone().unwrap_or_else(|| PrRecord {
         author: pull.user.login.clone(),
@@ -493,11 +517,19 @@ async fn reconcile_pull(
     record.head_ref = pull.head.r#ref.clone().unwrap_or_default();
     record.head_sha = pull.head.sha.clone();
     record.patch_id = patch.clone();
+    if patch_changed
+        && (!head_changed || bot_rebased)
+        && record.enqueued_by.is_some()
+        && record.enqueued_patch_id.as_deref() != Some(patch.as_str())
+    {
+        record.enqueued_patch_id = Some(patch.clone());
+    }
     record.updated_at = now;
     state.storage.put_pr(spec.repo_id, pull.number, &record)?;
 
-    // A changed patch aborts an active attempt and re-evaluates the enqueue.
-    if patch_changed && record.state()?.is_active() {
+    // A changed patch aborts an active attempt and re-evaluates the enqueue,
+    // unless the change is the bot's own in-place rebase.
+    if patch_changed && !bot_rebased && record.state()?.is_active() {
         fail(state, spec, pull.number, "superseded by a push").await;
         record = state
             .storage
@@ -1278,6 +1310,56 @@ async fn resolve_dispatched_run(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DependencyStatus {
+    Satisfied,
+    Waiting(u64),
+    Broken(u64),
+}
+
+/// Resolve whether a queued PR may start. GitHub is the source of truth: a
+/// dependency is satisfied only once it is merged, not merely enqueued.
+async fn dependency_status(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    cache: &mut HashMap<u64, DependencyStatus>,
+) -> Result<DependencyStatus> {
+    let Some(record) = state.storage.get_dependency(spec.repo_id, number)? else {
+        return Ok(DependencyStatus::Satisfied);
+    };
+    let on = record.on;
+    if on == number {
+        return Ok(DependencyStatus::Broken(on));
+    }
+    if let Some(status) = cache.get(&on) {
+        return Ok(*status);
+    }
+    let status = match state
+        .github
+        .pull(spec.installation_id, &spec.owner, &spec.name, on)
+        .await
+    {
+        Ok(pull) if pull.merged => DependencyStatus::Satisfied,
+        Ok(pull) if pull.state.eq_ignore_ascii_case("open") => DependencyStatus::Waiting(on),
+        Ok(_) => DependencyStatus::Broken(on),
+        Err(err) if error_status(&err) == Some(404) => DependencyStatus::Broken(on),
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                pr = number,
+                dependency = on,
+                error = %error_chain(&err),
+                "cannot read dependency; retrying next tick"
+            );
+            DependencyStatus::Waiting(on)
+        }
+    };
+    cache.insert(on, status);
+    Ok(status)
+}
+
 async fn advance(
     state: &Arc<AppState>,
     spec: &RepoSpec,
@@ -1294,7 +1376,34 @@ async fn advance(
             .with_context(|| format!("advance PR #{number}"));
     }
 
-    let Some((number, pr)) = state.storage.next_queued(spec.repo_id, &config.base)? else {
+    let mut dependency_cache = HashMap::new();
+    let mut next = None;
+    for (number, pr) in state.storage.queued(spec.repo_id, &config.base)? {
+        match dependency_status(state, spec, number, &mut dependency_cache).await? {
+            DependencyStatus::Satisfied => {
+                next = Some((number, pr));
+                break;
+            }
+            DependencyStatus::Waiting(on) => {
+                debug!(
+                    repo = %spec.full_name(),
+                    pr = number,
+                    dependency = on,
+                    "PR is waiting for its dependency"
+                );
+            }
+            DependencyStatus::Broken(on) => {
+                fail(
+                    state,
+                    spec,
+                    number,
+                    &format!("dependency #{on} was closed without merging"),
+                )
+                .await;
+            }
+        }
+    }
+    let Some((number, pr)) = next else {
         return Ok(());
     };
     let token = state.github.token(spec.installation_id).await?;
@@ -2033,6 +2142,11 @@ async fn run_command(
             return Ok(());
         }
         if !manages_base {
+            let hint = if matches!(command, Command::Depend { .. }) {
+                " Retarget the PR to that branch first."
+            } else {
+                ""
+            };
             state
                 .github
                 .comment(
@@ -2040,7 +2154,7 @@ async fn run_command(
                     &spec.owner,
                     &spec.name,
                     number,
-                    &format!("anastome: this bot only manages `{}`.", config.base),
+                    &format!("anastome: this bot only manages `{}`.{hint}", config.base),
                 )
                 .await?;
             return Ok(());
@@ -2305,6 +2419,191 @@ async fn run_command(
             )?;
             Ok(())
         }
+        Command::Depend { on } => {
+            // Serialise with a reconcile tick: otherwise an attempt could
+            // start between the active check and writing the edge.
+            let _guard = state.lock.lock().await;
+            if !(has_role(&config.commands.enqueue_roles) || is_author) {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: only the PR author or a writer may set dependencies.",
+                    )
+                    .await?;
+                return Ok(());
+            }
+            if state
+                .storage
+                .get_pr(spec.repo_id, number)?
+                .is_some_and(|pr| pr.is_active().unwrap_or(false))
+            {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: cannot change dependencies while an attempt is active.",
+                    )
+                    .await?;
+                return Ok(());
+            }
+
+            let Some(on) = on else {
+                state.storage.clear_dependency(spec.repo_id, number)?;
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: dependency cleared.",
+                    )
+                    .await?;
+                return Ok(());
+            };
+
+            if on == number {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        "anastome: a PR cannot depend on itself.",
+                    )
+                    .await?;
+                return Ok(());
+            }
+
+            let dependency = state
+                .github
+                .pull(spec.installation_id, &spec.owner, &spec.name, on)
+                .await
+                .with_context(|| format!("load dependency #{on} for PR #{number}"))?;
+
+            if dependency.merged {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        &format!("anastome: #{on} is already merged; no dependency recorded."),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            if !dependency.state.eq_ignore_ascii_case("open") {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        &format!("anastome: #{on} is not open; no dependency recorded."),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            let dep_same_repo = dependency
+                .head
+                .repo
+                .as_ref()
+                .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&full_name));
+            if !dep_same_repo {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        &format!("anastome: #{on} is a fork PR; it cannot be a dependency."),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            if dependency.base.r#ref.as_deref() != Some(config.base.as_str()) {
+                let found = dependency.base.r#ref.as_deref().unwrap_or("(unknown)");
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        &format!(
+                            "anastome: #{on} targets `{found}`, not `{}`; \
+                             dependencies must land on the same base.",
+                            config.base
+                        ),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            if state.storage.dependency_reaches(spec.repo_id, on, number)? {
+                state
+                    .github
+                    .comment(
+                        spec.installation_id,
+                        &spec.owner,
+                        &spec.name,
+                        number,
+                        &format!(
+                            "anastome: #{number} depending on #{on} would create a dependency cycle."
+                        ),
+                    )
+                    .await?;
+                return Ok(());
+            }
+
+            let previous = state
+                .storage
+                .get_dependency(spec.repo_id, number)?
+                .map(|dependency| dependency.on);
+            state.storage.set_dependency(
+                spec.repo_id,
+                number,
+                &DependencyRecord {
+                    on,
+                    requested_by: login.to_owned(),
+                    requested_by_id: user_id,
+                    created_at: now(),
+                },
+            )?;
+
+            let queued = state
+                .storage
+                .get_pr(spec.repo_id, number)?
+                .is_some_and(|pr| pr.state == State::Queued.as_u8());
+            let mut body = if previous == Some(on) {
+                format!("anastome: #{number} already depends on #{on}.")
+            } else {
+                format!("anastome: #{number} now depends on #{on}.")
+            };
+            body.push_str(&format!(" It will not be attempted until #{on} is merged."));
+            if !queued {
+                body.push_str(&format!(
+                    " It is not queued; comment `{} enqueue` when it should land.",
+                    config.commands.prefix
+                ));
+            }
+            state
+                .github
+                .comment(spec.installation_id, &spec.owner, &spec.name, number, &body)
+                .await?;
+            Ok(())
+        }
         Command::Status => {
             if role.is_none() && !is_author {
                 state
@@ -2333,6 +2632,7 @@ async fn run_command(
                 return Ok(());
             };
             let watch = state.storage.get_watch(spec.repo_id, number)?;
+            let dependency = state.storage.get_dependency(spec.repo_id, number)?;
             let active = state.storage.active(spec.repo_id, &config.base)?;
             let waiting = queue_depth(&state, spec, &config.base)?;
             let ahead = state
@@ -2344,6 +2644,7 @@ async fn run_command(
                 &pull,
                 &record,
                 watch.as_ref(),
+                dependency.as_ref(),
                 active,
                 ahead,
                 waiting,
@@ -2389,6 +2690,7 @@ fn format_status(
     pull: &PullRequest,
     pr: &PrRecord,
     watch: Option<&WatchRecord>,
+    dependency: Option<&DependencyRecord>,
     active: Option<u64>,
     ahead: Option<usize>,
     waiting: usize,
@@ -2502,6 +2804,13 @@ fn format_status(
             "- User run in progress on `{}` · requested {}",
             short_sha(&watch.head_sha),
             human_age(now() - watch.requested_at)
+        ));
+    }
+
+    if let Some(dependency) = dependency {
+        details.push(format!(
+            "- Depends on #{}; it must be merged first.",
+            dependency.on
         ));
     }
 
@@ -2784,6 +3093,7 @@ mod tests {
             pull,
             pr,
             watch,
+            None,
             active,
             ahead,
             waiting,
@@ -2879,6 +3189,29 @@ mod tests {
         pull.user.login = "serephus".into();
         let body = render(&test_pr(State::Candidate), &pull, None, None, None, 20);
         assert!(body.contains("The queue is full (20/20)"));
+    }
+
+    #[test]
+    fn status_names_dependency() {
+        let dependency = DependencyRecord {
+            on: 42,
+            requested_by: "alice".into(),
+            requested_by_id: 1,
+            created_at: now(),
+        };
+        let body = format_status(
+            &test_spec(),
+            &test_config(),
+            &test_pull(),
+            &test_pr(State::Queued),
+            None,
+            Some(&dependency),
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(body.contains("Depends on #42; it must be merged first."));
     }
 
     #[test]

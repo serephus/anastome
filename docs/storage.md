@@ -22,6 +22,8 @@ const ATTEMPTS: TableDefinition<AttemptKey, AttemptRecord> = TableDefinition::ne
 const EVENTS:   TableDefinition<&str, EventRecord>       = TableDefinition::new("events");
 const WATCHES:  TableDefinition<PrKey, WatchRecord>      = TableDefinition::new("run_watches");
 const COMMENTS: TableDefinition<PrKey, CommentIds>       = TableDefinition::new("comments");
+const DEPENDENCIES: TableDefinition<PrKey, DependencyRecord> =
+    TableDefinition::new("dependencies");
 ```
 
 | Table | Key → Value | Notes |
@@ -34,11 +36,16 @@ const COMMENTS: TableDefinition<PrKey, CommentIds>       = TableDefinition::new(
 | `EVENTS` | delivery id → `EventRecord` | webhook dedupe |
 | `WATCHES` | `(repo_id, number)` → `WatchRecord` | user-triggered run to report |
 | `COMMENTS` | `(repo_id, number)` → `CommentIds` | transient status comments to remove |
+| `DEPENDENCIES` | `(repo_id, number)` → `DependencyRecord` | PR this PR waits for |
 
 No `QUEUE` index and no approvals table. The next queued PR is the minimum
 `enqueued_at` among `PRS` records with `state == queued` for that
 `(repo_id, base)`. Enqueue provenance lives on the PR record itself. Tens of
 records per repo; a scan per tick is cheaper than an index that can drift.
+
+`DEPENDENCIES` is additive: it is opened on startup like the other tables, so an
+existing database does not need a format-version bump. The edge is kept out of
+`PrRecord` to preserve the on-disk record layout.
 
 ## Records
 
@@ -108,6 +115,14 @@ struct EventRecord {
     kind: String,
     payload: Vec<u8>,
     received_at: i64,
+}
+
+#[derive(Value, Debug, Clone)]
+struct DependencyRecord {
+    on: u64,                // the PR this PR must wait for
+    requested_by: String,
+    requested_by_id: u64,
+    created_at: i64,
 }
 ```
 
