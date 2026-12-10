@@ -230,6 +230,11 @@ If no run appears in 30 s, retry (≤3).
 Checks are never reused across attempts, even when the head was already on the
 tip: an old run may predate the current config, workflow, or base state.
 
+GitHub does not show job checks produced by a `workflow_dispatch` in the pull
+request's checks section. The gate check therefore carries the job list itself:
+its `details_url` points at the dispatched run, and its output summary lists
+every required check with its live status and job link.
+
 ### 7.3 Wait
 
 State `testing`. Wait for every context in `ci.required_checks` to appear on

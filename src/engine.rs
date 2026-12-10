@@ -37,6 +37,15 @@ impl RepoSpec {
     }
 }
 
+impl AppState {
+    /// The App's slug, as it appears in check run `app.slug`.
+    fn app_slug(&self) -> &str {
+        self.bot_login
+            .strip_suffix("[bot]")
+            .unwrap_or(&self.bot_login)
+    }
+}
+
 pub struct AppState {
     pub storage: Arc<Storage>,
     pub git: Arc<Git>,
@@ -621,6 +630,7 @@ async fn report_user_run(
             Vec::new()
         }
     };
+    let checks = external_checks(state.app_slug(), &checks);
     let all_done = config.ci.required_checks.iter().all(|name| {
         checks
             .iter()
@@ -695,6 +705,7 @@ async fn ensure_check_run(
                     id,
                     status: "in_progress",
                     conclusion: None,
+                    details_url: None,
                     title,
                     summary,
                 },
@@ -712,6 +723,7 @@ async fn ensure_check_run(
                 repo: &spec.name,
                 name: CHECK_NAME,
                 head_sha: sha,
+                details_url: None,
                 title,
                 summary,
             },
@@ -724,11 +736,14 @@ async fn ensure_check_run(
     Ok(())
 }
 
-async fn complete_check_run(
+#[allow(clippy::too_many_arguments)]
+async fn publish_check_run(
     state: &Arc<AppState>,
     spec: &RepoSpec,
     pr: &PrRecord,
-    conclusion: &str,
+    status: &str,
+    conclusion: Option<&str>,
+    details_url: Option<&str>,
     title: &str,
     summary: &str,
 ) -> Result<()> {
@@ -746,15 +761,167 @@ async fn complete_check_run(
                 owner: &spec.owner,
                 repo: &spec.name,
                 id,
-                status: "completed",
-                conclusion: Some(conclusion),
+                status,
+                conclusion,
+                details_url,
                 title,
                 summary,
             },
         )
         .await
-        .context("complete check run")?;
+        .context("publish check run")?;
     Ok(())
+}
+
+async fn complete_check_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    pr: &PrRecord,
+    conclusion: &str,
+    title: &str,
+    summary: &str,
+) -> Result<()> {
+    publish_check_run(
+        state,
+        spec,
+        pr,
+        "completed",
+        Some(conclusion),
+        None,
+        title,
+        summary,
+    )
+    .await
+}
+
+/// Refresh the in-progress gate check, e.g. to attach the dispatched run link.
+async fn refresh_check_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    pr: &PrRecord,
+    details_url: Option<&str>,
+    title: &str,
+    summary: &str,
+) -> Result<()> {
+    publish_check_run(
+        state,
+        spec,
+        pr,
+        "in_progress",
+        None,
+        details_url,
+        title,
+        summary,
+    )
+    .await
+}
+
+/// Check runs published by this App (the gate itself).
+fn is_own_check(app_slug: &str, check: &CheckRun) -> bool {
+    check.app.as_ref().is_some_and(|app| app.slug == app_slug)
+}
+
+/// The checks GitHub actually reported for the tested head, without anastome's
+/// own gate check. Only these are used for gating and summaries.
+fn external_checks(app_slug: &str, checks: &[CheckRun]) -> Vec<CheckRun> {
+    checks
+        .iter()
+        .filter(|check| !is_own_check(app_slug, check))
+        .cloned()
+        .collect()
+}
+
+fn actions_run_url(spec: &RepoSpec, run_id: u64) -> String {
+    format!(
+        "https://github.com/{}/{}/actions/runs/{run_id}",
+        spec.owner, spec.name
+    )
+}
+
+/// Find the Actions run produced by the dispatch so the gate's Details button
+/// can link to it. `workflow_dispatch` sometimes returns no run id.
+async fn resolve_dispatched_run(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    pr: &PrRecord,
+    tested: &str,
+    run_id: Option<u64>,
+) -> (Option<u64>, Option<String>) {
+    if let Some(id) = run_id {
+        return (Some(id), Some(actions_run_url(spec, id)));
+    }
+    match state
+        .github
+        .latest_run_for(
+            spec.installation_id,
+            &spec.owner,
+            &spec.name,
+            &pr.head_ref,
+            tested,
+        )
+        .await
+    {
+        Ok(Some(run)) => {
+            let url = run
+                .html_url
+                .clone()
+                .unwrap_or_else(|| actions_run_url(spec, run.id));
+            (Some(run.id), Some(url))
+        }
+        Ok(None) => (None, None),
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                sha = tested,
+                error = %error_chain(&err),
+                "cannot resolve dispatched run"
+            );
+            (None, None)
+        }
+    }
+}
+
+const RUNNING_TITLE: &str = "anastome: CI is running";
+
+/// Refresh the gate check's output with the live per-check statuses and links.
+/// The check run returned by `checks` carries the output we last published, so
+/// comparing against it avoids a PATCH on every tick (and the webhook loop that
+/// would cause).
+async fn refresh_gate_summary(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    pr: &PrRecord,
+    checks: &[CheckRun],
+    summary: &str,
+) {
+    let Some(gate) = checks
+        .iter()
+        .find(|check| check.name == CHECK_NAME && is_own_check(state.app_slug(), check))
+    else {
+        return;
+    };
+    let run_url = pr.run_id.map(|id| actions_run_url(spec, id));
+    let unchanged = gate.output.as_ref().is_some_and(|output| {
+        output.title.as_deref().map(str::trim) == Some(RUNNING_TITLE)
+            && output.summary.as_deref().map(str::trim) == Some(summary.trim())
+            && (run_url.is_none() || gate.details_url == run_url)
+    });
+    if unchanged {
+        return;
+    }
+    if let Err(err) =
+        refresh_check_run(state, spec, pr, run_url.as_deref(), RUNNING_TITLE, summary).await
+    {
+        warn!(
+            repo = %spec.full_name(),
+            installation = spec.installation_id,
+            pr = number,
+            error = %error_chain(&err),
+            "cannot refresh check run summary"
+        );
+    }
 }
 
 async fn fail_check(
@@ -963,9 +1130,38 @@ async fn step(
                     }
                 }
             }
+            let (run_id, run_url) = resolve_dispatched_run(state, spec, &pr, &tested, run_id).await;
             state
                 .storage
                 .set_run(spec.repo_id, number, run_id, State::Testing, now)?;
+            if let Some(run_url) = run_url {
+                let refreshed = state
+                    .storage
+                    .get_pr(spec.repo_id, number)?
+                    .context("PR disappeared")?;
+                let summary = format!(
+                    "Dispatched {} on `{tested}`.\n\n[Workflow run]({run_url})",
+                    config.ci.workflows.join(", ")
+                );
+                if let Err(err) = refresh_check_run(
+                    state,
+                    spec,
+                    &refreshed,
+                    Some(&run_url),
+                    RUNNING_TITLE,
+                    &summary,
+                )
+                .await
+                {
+                    warn!(
+                        repo = %spec.full_name(),
+                        installation = spec.installation_id,
+                        pr = number,
+                        error = %error_chain(&err),
+                        "cannot attach run link to check run"
+                    );
+                }
+            }
             Ok(())
         }
         State::Testing => {
@@ -977,12 +1173,16 @@ async fn step(
                 .github
                 .checks(spec.installation_id, &spec.owner, &spec.name, &tested)
                 .await?;
-            let summary = format_check_summary(&checks, &config.ci.required_checks);
+            let external = external_checks(state.app_slug(), &checks);
+            let summary = format_check_summary(&external, &config.ci.required_checks);
+            if let Some(summary) = &summary {
+                refresh_gate_summary(state, spec, number, &pr, &checks, summary).await;
+            }
             if now - pr.updated_at > config.ci.timeout.as_secs() as i64 {
                 fail_with_detail(state, spec, number, "CI timed out", summary.as_deref()).await;
                 return Ok(());
             }
-            let outcome = required_outcome(&checks, &config.ci.required_checks);
+            let outcome = required_outcome(&external, &config.ci.required_checks);
             match outcome {
                 CheckOutcome::Pending => Ok(()),
                 CheckOutcome::Failed(name) => {
@@ -1118,6 +1318,7 @@ async fn step(
                             Vec::new()
                         }
                     };
+                    let checks = external_checks(state.app_slug(), &checks);
                     let mut body = format!("anastome: merged as {sha} (tested head {tested}).");
                     if let Some(summary) = format_check_summary(&checks, &config.ci.required_checks)
                     {
@@ -1359,10 +1560,14 @@ fn format_check_summary(checks: &[CheckRun], required: &[String]) -> Option<Stri
     for name in required {
         let line = match checks.iter().find(|check| &check.name == name) {
             Some(check) => {
-                let conclusion = check.conclusion.as_deref().unwrap_or("unknown");
+                let state = if check.status == "completed" {
+                    check.conclusion.as_deref().unwrap_or("unknown")
+                } else {
+                    &check.status
+                };
                 match &check.html_url {
-                    Some(url) => format!("- `{name}`: {conclusion} — {url}"),
-                    None => format!("- `{name}`: {conclusion}"),
+                    Some(url) => format!("- `{name}`: {state} — {url}"),
+                    None => format!("- `{name}`: {state}"),
                 }
             }
             None => format!("- `{name}`: not reported"),
@@ -1828,6 +2033,9 @@ mod tests {
             conclusion: conclusion.map(str::to_owned),
             head_sha: "a".repeat(40),
             html_url: None,
+            details_url: None,
+            app: None,
+            output: None,
         }
     }
 
@@ -1845,6 +2053,39 @@ mod tests {
         assert!(summary.contains("`a`: success — https://example.test/a"));
         assert!(summary.contains("`b`: success"));
         assert!(summary.contains("Checks:"));
+    }
+
+    #[test]
+    fn formats_running_checks_with_status() {
+        let required = vec!["a".to_string()];
+        let summary = format_check_summary(&[check("a", "in_progress", None)], &required).unwrap();
+        assert!(summary.contains("`a`: in_progress"));
+    }
+
+    #[test]
+    fn ignores_own_check_runs() {
+        use crate::github::CheckApp;
+
+        let own = |mut check: CheckRun| {
+            check.app = Some(CheckApp {
+                slug: "anastome".into(),
+            });
+            check
+        };
+        let mut real = check("Nix Build", "in_progress", None);
+        real.app = Some(CheckApp {
+            slug: "github-actions".into(),
+        });
+        let external = external_checks(
+            "anastome",
+            &[
+                own(check("anastome", "in_progress", None)),
+                own(check("Nix Build", "completed", Some("success"))),
+                real,
+            ],
+        );
+        assert_eq!(external.len(), 1);
+        assert_eq!(external[0].status, "in_progress");
     }
 
     #[test]

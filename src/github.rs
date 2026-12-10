@@ -88,6 +88,19 @@ pub struct Content {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct CheckApp {
+    pub slug: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckOutput {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct CheckRun {
     pub name: String,
     pub status: String,
@@ -95,6 +108,12 @@ pub struct CheckRun {
     pub head_sha: String,
     #[serde(default)]
     pub html_url: Option<String>,
+    #[serde(default)]
+    pub details_url: Option<String>,
+    #[serde(default)]
+    pub app: Option<CheckApp>,
+    #[serde(default)]
+    pub output: Option<CheckOutput>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +132,7 @@ pub struct CheckRunSpec<'a> {
     pub repo: &'a str,
     pub name: &'a str,
     pub head_sha: &'a str,
+    pub details_url: Option<&'a str>,
     pub title: &'a str,
     pub summary: &'a str,
 }
@@ -123,6 +143,7 @@ pub struct CheckRunUpdate<'a> {
     pub id: u64,
     pub status: &'a str,
     pub conclusion: Option<&'a str>,
+    pub details_url: Option<&'a str>,
     pub title: &'a str,
     pub summary: &'a str,
 }
@@ -483,7 +504,7 @@ impl Github {
         run: &CheckRunSpec<'_>,
     ) -> Result<u64> {
         let client = self.client(installation_id).await?;
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "name": run.name,
             "head_sha": run.head_sha,
             "status": "in_progress",
@@ -492,6 +513,9 @@ impl Github {
                 "summary": redact_secrets(run.summary),
             },
         });
+        if let Some(details_url) = run.details_url {
+            body["details_url"] = serde_json::Value::String(details_url.to_owned());
+        }
         let created: CreatedCheckRun = client
             .post(
                 format!("/repos/{}/{}/check-runs", run.owner, run.repo),
@@ -522,6 +546,9 @@ impl Github {
         });
         if let Some(conclusion) = run.conclusion {
             body["conclusion"] = serde_json::Value::String(conclusion.to_owned());
+        }
+        if let Some(details_url) = run.details_url {
+            body["details_url"] = serde_json::Value::String(details_url.to_owned());
         }
         let _: serde_json::Value = client
             .patch(
