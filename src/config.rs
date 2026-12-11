@@ -10,6 +10,42 @@ use crate::pathfilter::PathFilter;
 /// Path of the repository configuration on the base branch.
 pub const CONFIG_PATH: &str = ".github/anastome.yml";
 
+/// A `.github/anastome.yml` that exists but cannot be used.
+///
+/// This wraps the YAML/validation error so callers can tell a repository that
+/// opted out (the file is missing) or a transient GitHub failure apart from a
+/// configuration the user has to fix.
+#[derive(Debug)]
+pub struct InvalidConfig {
+    detail: String,
+}
+
+impl InvalidConfig {
+    pub fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for InvalidConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for InvalidConfig {}
+
+/// The invalid configuration in an error chain, if there is one.
+pub fn invalid_config(err: &anyhow::Error) -> Option<&InvalidConfig> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<InvalidConfig>())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
@@ -243,6 +279,11 @@ impl fmt::Display for Role {
 
 impl RepoConfig {
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_inner(text)
+            .map_err(|err| anyhow::Error::new(InvalidConfig::new(format!("{err:#}"))))
+    }
+
+    fn parse_inner(text: &str) -> Result<Self> {
         let cfg: Self =
             serde_norway::from_str(text).context("parse .github/anastome.yml as YAML")?;
         cfg.validate()?;
@@ -482,6 +523,22 @@ mod tests {
     #[test]
     fn deployed_config_parses() {
         RepoConfig::parse(include_str!("../.github/anastome.yml")).unwrap();
+    }
+
+    #[test]
+    fn invalid_config_is_identifiable() {
+        // The old schema: a list of strings instead of workflow objects.
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows: [check.yml]
+  required_checks: [check]
+"#;
+        let err = RepoConfig::parse(text).unwrap_err();
+        let invalid = invalid_config(&err).expect("parse errors are configuration errors");
+        assert!(invalid.detail().contains("check.yml"));
+        assert!(invalid.detail().contains("WorkflowConfig"));
     }
 
     #[test]
