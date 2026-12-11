@@ -66,6 +66,7 @@ async fn main() -> Result<()> {
         reconcile: Default::default(),
         labels_ready: Default::default(),
         discovery: Default::default(),
+        config_notices: Default::default(),
         lock: Default::default(),
     });
 

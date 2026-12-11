@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 
 use crate::commands::{self, Command, Parsed};
-use crate::config::{CONFIG_PATH, RepoConfig, Role};
+use crate::config::{CONFIG_PATH, InvalidConfig, RepoConfig, Role, invalid_config};
 use crate::git::{Git, RebaseOutcome};
 use crate::github::{
     CheckRun, CheckRunSpec, CheckRunUpdate, Github, MergeOutcome, PullRequest, decode_content,
@@ -19,7 +19,8 @@ use crate::github::{
 };
 use crate::policy::PrSnapshot;
 use crate::storage::{
-    DependencyRecord, MirrorRecord, PrRecord, RepoRecord, State, Storage, WatchRecord,
+    ConfigNoticeRecord, DependencyRecord, MirrorRecord, PrRecord, RepoRecord, State, Storage,
+    WatchRecord,
 };
 
 pub const TICK: Duration = Duration::from_secs(45);
@@ -60,6 +61,13 @@ impl RepoSpec {
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
+}
+
+/// A managed repository whose configuration could not be used, together with
+/// the error to show the user.
+pub struct ConfigProblem {
+    pub spec: RepoSpec,
+    pub error: anyhow::Error,
 }
 
 impl AppState {
@@ -158,6 +166,9 @@ pub struct AppState {
     /// Repositories whose managed labels have already been created.
     pub labels_ready: Mutex<HashSet<(u64, String)>>,
     pub discovery: Mutex<Discovery>,
+    /// Serialises configuration-error comments so two webhook deliveries for
+    /// the same PR cannot post duplicates.
+    pub config_notices: Mutex<()>,
     pub lock: Mutex<()>,
 }
 
@@ -193,7 +204,9 @@ async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
         )
         .await
         .with_context(|| format!("fetch {CONFIG_PATH} from {}", spec.full_name()))?;
-    let yaml = decode_content(&content)?;
+    let yaml = decode_content(&content).map_err(|err| {
+        anyhow::Error::new(InvalidConfig::new(format!("decode {CONFIG_PATH}: {err:#}")))
+    })?;
     let config = RepoConfig::parse(&yaml)
         .with_context(|| format!("parse {CONFIG_PATH} of {}", spec.full_name()))?;
     for warning in config.warnings() {
@@ -337,11 +350,7 @@ async fn discover(state: &Arc<AppState>, discovery: &mut Discovery) {
                 );
             }
             Err(err) => {
-                debug!(
-                    repo = %spec.full_name(),
-                    error = %error_chain(&err),
-                    "no usable config; not managing"
-                );
+                log_bootstrap_failure(spec, &err, "no usable config; not managing");
                 if is_rate_limited(&err) {
                     throttled = true;
                     reset = reset.max(error_rate_limit_reset(&err));
@@ -389,16 +398,15 @@ fn schedule_failure(discovery: &mut Discovery, err: &anyhow::Error) {
 /// Adopt the repository identity from a webhook. This makes a recreated repo
 /// or a reinstalled App work without restarting the process. Storage is keyed
 /// by repo id, so a recreation starts a fresh record; the old one is orphaned.
-pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
-    let Some(full_name) = payload
+///
+/// Returns the failure when this webhook tried to bootstrap a repository and
+/// its configuration could not be loaded, so the caller can tell the PR author
+/// instead of silently ignoring them.
+pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) -> Option<ConfigProblem> {
+    let full_name = payload
         .pointer("/repository/full_name")
-        .and_then(Value::as_str)
-    else {
-        return;
-    };
-    let Some(repo_id) = payload.pointer("/repository/id").and_then(Value::as_u64) else {
-        return;
-    };
+        .and_then(Value::as_str)?;
+    let repo_id = payload.pointer("/repository/id").and_then(Value::as_u64)?;
     let installation_id = payload.pointer("/installation/id").and_then(Value::as_u64);
     let default_branch = payload
         .pointer("/repository/default_branch")
@@ -423,7 +431,7 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
             && spec.installation_id == installation_id
             && spec.default_branch == default_branch
         {
-            return;
+            return None;
         }
         warn!(
             repo = %full_name,
@@ -446,18 +454,14 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
             }
         }
         if let Err(err) = bootstrap_spec(state, &spec).await {
-            warn!(
-                repo = %spec.full_name(),
-                installation = spec.installation_id,
-                error = %error_chain(&err),
-                "bootstrap after webhook failed"
-            );
+            log_bootstrap_failure(&spec, &err, "bootstrap after webhook failed");
+            return Some(ConfigProblem { spec, error: err });
         }
-        return;
+        return None;
     }
 
     let (Some(owner), Some(name), Some(installation_id)) = (owner, name, installation_id) else {
-        return;
+        return None;
     };
     let spec = RepoSpec {
         repo_id,
@@ -477,15 +481,212 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
                 installation = spec.installation_id,
                 "repository discovered from webhook"
             );
+            None
         }
         Err(err) => {
-            debug!(
-                repo = %spec.full_name(),
-                error = %error_chain(&err),
-                "no usable config; not managing"
-            );
+            log_bootstrap_failure(&spec, &err, "no usable config; not managing");
+            Some(ConfigProblem { spec, error: err })
         }
     }
+}
+
+/// A missing `.github/anastome.yml` is an opt-out, but an existing file that
+/// does not parse or validate is a user error and deserves a warning.
+fn log_bootstrap_failure(spec: &RepoSpec, err: &anyhow::Error, message: &str) {
+    if invalid_config(err).is_some() {
+        warn!(
+            repo = %spec.full_name(),
+            error = %error_chain(err),
+            "repository configuration is invalid; not managing"
+        );
+    } else {
+        debug!(
+            repo = %spec.full_name(),
+            error = %error_chain(err),
+            "{message}"
+        );
+    }
+}
+
+/// Tell the PR why the repository's configuration was rejected. The exact
+/// error is included, because "the bot is silent" is impossible to debug from
+/// the PR alone.
+pub async fn report_config_problem(state: &Arc<AppState>, payload: &Value, problem: ConfigProblem) {
+    if invalid_config(&problem.error).is_none() {
+        return;
+    }
+    if payload.pointer("/sender/login").and_then(Value::as_str) == Some(state.bot_login.as_str()) {
+        return;
+    }
+    let numbers = payload_pull_requests(payload);
+    if numbers.is_empty() {
+        return;
+    }
+    let detail = error_chain(&problem.error);
+    let body = config_error_body(&problem.spec, &detail);
+
+    // Serialise the whole check/post/store sequence: check_run and
+    // workflow_run deliveries for the same PR often arrive concurrently.
+    let _guard = state.config_notices.lock().await;
+    for number in numbers {
+        let previous = match state.storage.config_notice(problem.spec.repo_id, number) {
+            Ok(previous) => previous,
+            Err(err) => {
+                warn!(
+                    repo = %problem.spec.full_name(),
+                    pr = number,
+                    error = %error_chain(&err),
+                    "cannot read config notice"
+                );
+                continue;
+            }
+        };
+        if previous
+            .as_ref()
+            .is_some_and(|notice| notice.error == detail)
+        {
+            continue;
+        }
+
+        match state
+            .github
+            .comment(
+                problem.spec.installation_id,
+                &problem.spec.owner,
+                &problem.spec.name,
+                number,
+                &body,
+            )
+            .await
+        {
+            Ok(id) => {
+                // A different error on the same PR replaces the old comment
+                // rather than leaving two contradictory explanations.
+                if let Some(comment_id) = previous.and_then(|notice| notice.comment_id)
+                    && let Err(err) = state
+                        .github
+                        .delete_comment(
+                            problem.spec.installation_id,
+                            &problem.spec.owner,
+                            &problem.spec.name,
+                            comment_id,
+                        )
+                        .await
+                {
+                    warn!(
+                        repo = %problem.spec.full_name(),
+                        pr = number,
+                        comment = comment_id,
+                        error = %error_chain(&err),
+                        "cannot delete stale config notice"
+                    );
+                }
+                if let Err(err) = state.storage.put_config_notice(
+                    problem.spec.repo_id,
+                    number,
+                    &ConfigNoticeRecord {
+                        error: detail.clone(),
+                        comment_id: Some(id),
+                        updated_at: now(),
+                    },
+                ) {
+                    warn!(
+                        repo = %problem.spec.full_name(),
+                        pr = number,
+                        error = %error_chain(&err),
+                        "cannot record config notice"
+                    );
+                }
+                info!(
+                    repo = %problem.spec.full_name(),
+                    pr = number,
+                    "posted repository configuration error"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    repo = %problem.spec.full_name(),
+                    pr = number,
+                    error = %error_chain(&err),
+                    "cannot post repository configuration error"
+                );
+            }
+        }
+    }
+}
+
+/// Re-read the cached config for a repository that is already managed. This
+/// catches a config that became invalid after startup (for example a push to
+/// the default branch), where adoption returns early without fetching.
+pub async fn report_managed_config_problem(state: &Arc<AppState>, payload: &Value) {
+    // Only direct PR events. check_run/workflow_run bursts share one reconcile
+    // and must not each trigger a config fetch when the cached copy is invalid.
+    if payload.get("pull_request").is_none() && payload.pointer("/issue/pull_request").is_none() {
+        return;
+    }
+    if payload.pointer("/sender/login").and_then(Value::as_str) == Some(state.bot_login.as_str()) {
+        return;
+    }
+    let Some(repo_id) = payload.pointer("/repository/id").and_then(Value::as_u64) else {
+        return;
+    };
+    let spec = {
+        let repos = state.repos.read().await;
+        repos.iter().find(|spec| spec.repo_id == repo_id).cloned()
+    };
+    let Some(spec) = spec else {
+        return;
+    };
+    // `config_for` normally serves the in-memory cache; only a default-branch
+    // push or the five-minute refresh reaches GitHub.
+    if let Err(err) = config_for(state, &spec).await
+        && invalid_config(&err).is_some()
+    {
+        report_config_problem(state, payload, ConfigProblem { spec, error: err }).await;
+    }
+}
+
+/// PR numbers a webhook payload refers to. Check and workflow events carry the
+/// PRs they ran for; pull_request and issue_comment carry the PR directly.
+fn payload_pull_requests(payload: &Value) -> Vec<u64> {
+    let mut numbers = Vec::new();
+    if let Some(number) = payload
+        .pointer("/pull_request/number")
+        .and_then(Value::as_u64)
+    {
+        numbers.push(number);
+    }
+    if payload.pointer("/issue/pull_request").is_some()
+        && let Some(number) = payload.pointer("/issue/number").and_then(Value::as_u64)
+    {
+        numbers.push(number);
+    }
+    for path in [
+        "/check_run/pull_requests",
+        "/check_suite/pull_requests",
+        "/workflow_run/pull_requests",
+    ] {
+        if let Some(items) = payload.pointer(path).and_then(Value::as_array) {
+            for item in items {
+                if let Some(number) = item.get("number").and_then(Value::as_u64) {
+                    numbers.push(number);
+                }
+            }
+        }
+    }
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+fn config_error_body(spec: &RepoSpec, detail: &str) -> String {
+    format!(
+        "anastome: `.github/anastome.yml` on `{branch}` is invalid, so this pull request is not being managed.\n\n\
+         ```text\n{detail}\n```\n\n\
+         Fix the file on `{branch}` and push. anastome reloads it automatically. \
+         See `examples/config.example.yml` in the anastome repository for the expected format.",
+        branch = spec.default_branch,
+    )
 }
 
 /// The repository config, from the in-memory cache when it is still fresh.
@@ -3280,6 +3481,39 @@ mod tests {
         };
         assert!(cached.fresh(now));
         assert!(!cached.fresh(now + CONFIG_REFRESH));
+    }
+
+    #[test]
+    fn webhook_payload_yields_associated_pull_requests() {
+        let payload = serde_json::json!({
+            "check_run": { "pull_requests": [{ "number": 7 }, { "number": 3 }] },
+            "workflow_run": { "pull_requests": [{ "number": 7 }] },
+        });
+        assert_eq!(payload_pull_requests(&payload), vec![3, 7]);
+
+        let payload = serde_json::json!({
+            "issue": { "number": 9, "pull_request": { "url": "..." } },
+        });
+        assert_eq!(payload_pull_requests(&payload), vec![9]);
+
+        // A plain issue comment is not a PR and must not be commented on.
+        let payload = serde_json::json!({ "issue": { "number": 9 } });
+        assert!(payload_pull_requests(&payload).is_empty());
+    }
+
+    #[test]
+    fn config_error_body_shows_detail_and_branch() {
+        let spec = RepoSpec {
+            repo_id: 1,
+            owner: "serephus".into(),
+            name: "nyx".into(),
+            installation_id: 2,
+            default_branch: "main".into(),
+        };
+        let body = config_error_body(&spec, "invalid type: string");
+        assert!(body.contains("`main`"));
+        assert!(body.contains("invalid type: string"));
+        assert!(body.contains("examples/config.example.yml"));
     }
 
     #[test]

@@ -121,7 +121,10 @@ async fn webhook(
 
         // Adopt a recreated repository or a changed installation before routing
         // the event; otherwise the stale id is silently ignored.
-        engine::adopt_webhook_repo(&state, &payload).await;
+        match engine::adopt_webhook_repo(&state, &payload).await {
+            Some(problem) => engine::report_config_problem(&state, &payload, problem).await,
+            None => engine::report_managed_config_problem(&state, &payload).await,
+        }
 
         // Installing the App, or changing which repositories it can see, is
         // the only webhook that changes the installation listing. Reconcile no

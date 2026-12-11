@@ -18,6 +18,8 @@ const WATCHES: TableDefinition<PrKey, WatchRecord> = TableDefinition::new("run_w
 const COMMENTS: TableDefinition<PrKey, CommentIds> = TableDefinition::new("comments");
 const MIRRORS: TableDefinition<MirrorKey, MirrorRecord> = TableDefinition::new("check_mirrors");
 const DEPENDENCIES: TableDefinition<PrKey, DependencyRecord> = TableDefinition::new("dependencies");
+const CONFIG_NOTICES: TableDefinition<PrKey, ConfigNoticeRecord> =
+    TableDefinition::new("config_notices");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -208,6 +210,15 @@ pub struct DependencyRecord {
     pub created_at: i64,
 }
 
+/// A configuration error already reported on a PR. Used to avoid repeating the
+/// same comment for every webhook delivery while the file stays broken.
+#[derive(Debug, Clone, Value)]
+pub struct ConfigNoticeRecord {
+    pub error: String,
+    pub comment_id: Option<u64>,
+    pub updated_at: i64,
+}
+
 pub struct Storage {
     db: Arc<Database>,
 }
@@ -267,6 +278,7 @@ impl Storage {
             txn.open_table(COMMENTS)?;
             txn.open_table(MIRRORS)?;
             txn.open_table(DEPENDENCIES)?;
+            txn.open_table(CONFIG_NOTICES)?;
         }
         txn.commit()?;
         Ok(())
@@ -954,6 +966,29 @@ impl Storage {
         txn.commit()?;
         Ok(ids)
     }
+
+    pub fn config_notice(&self, repo_id: u64, number: u64) -> Result<Option<ConfigNoticeRecord>> {
+        let txn = self.db.begin_read()?;
+        let notices = txn.open_table(CONFIG_NOTICES)?;
+        Ok(notices
+            .get(&PrKey { repo_id, number })?
+            .map(|value| value.value()))
+    }
+
+    pub fn put_config_notice(
+        &self,
+        repo_id: u64,
+        number: u64,
+        record: &ConfigNoticeRecord,
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut notices = txn.open_table(CONFIG_NOTICES)?;
+            notices.insert(PrKey { repo_id, number }, record.clone())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1104,6 +1139,27 @@ mod tests {
         storage.add_comment_id(1, 2, 10).unwrap();
         assert_eq!(storage.take_comment_ids(1, 2).unwrap(), vec![10, 11]);
         assert!(storage.take_comment_ids(1, 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn config_notice_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
+        assert!(storage.config_notice(1, 2).unwrap().is_none());
+        storage
+            .put_config_notice(
+                1,
+                2,
+                &ConfigNoticeRecord {
+                    error: "invalid config".into(),
+                    comment_id: Some(10),
+                    updated_at: now(),
+                },
+            )
+            .unwrap();
+        let stored = storage.config_notice(1, 2).unwrap().unwrap();
+        assert_eq!(stored.error, "invalid config");
+        assert_eq!(stored.comment_id, Some(10));
     }
 
     #[test]
