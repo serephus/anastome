@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 
 use crate::commands::{self, Command, Parsed};
@@ -33,6 +34,9 @@ const DISCOVERY_RETRY: Duration = Duration::from_secs(5 * 60);
 const RATE_LIMIT_MARGIN: Duration = Duration::from_secs(10);
 /// Cooldown when GitHub throttles without an `x-ratelimit-reset` header.
 const RATE_LIMIT_FALLBACK: Duration = Duration::from_secs(60);
+/// Refresh a cached repository config at least this often. A default-branch
+/// push invalidates it immediately; the TTL only covers a missed webhook.
+const CONFIG_REFRESH: Duration = Duration::from_secs(5 * 60);
 
 /// The required check run the App publishes on the tested head.
 pub const CHECK_NAME: &str = "anastome";
@@ -101,6 +105,47 @@ fn epoch_instant(epoch: u64) -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(epoch.saturating_sub(now)))
 }
 
+/// Parsed `.github/anastome.yml`, cached until a default-branch push or the
+/// safety TTL says to read it again.
+#[derive(Debug, Clone)]
+pub struct CachedConfig {
+    pub config: RepoConfig,
+    fetched_at: Instant,
+}
+
+impl CachedConfig {
+    fn fresh(&self, now: Instant) -> bool {
+        now.duration_since(self.fetched_at) < CONFIG_REFRESH
+    }
+}
+
+/// Coalesces webhook-driven reconciles into one worker.
+///
+/// A CI run emits a burst of `check_run`, `workflow_run`, and `push` events.
+/// Running a full reconcile per event duplicates work and multiplies API
+/// calls. Requests only set a dirty bit; the worker runs one pass per burst and
+/// another only if events arrived while it was already working.
+#[derive(Debug, Default)]
+pub struct ReconcileRequest {
+    dirty: AtomicBool,
+    notify: Notify,
+}
+
+impl ReconcileRequest {
+    pub fn request(&self) {
+        self.dirty.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> bool {
+        self.dirty.swap(false, Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        self.notify.notified().await;
+    }
+}
+
 pub struct AppState {
     pub storage: Arc<Storage>,
     pub git: Arc<Git>,
@@ -108,7 +153,8 @@ pub struct AppState {
     pub webhook_secret: Arc<Vec<u8>>,
     pub bot_login: String,
     pub repos: RwLock<Vec<RepoSpec>>,
-    pub configs: RwLock<HashMap<u64, RepoConfig>>,
+    pub configs: RwLock<HashMap<u64, CachedConfig>>,
+    pub reconcile: ReconcileRequest,
     /// Repositories whose managed labels have already been created.
     pub labels_ready: Mutex<HashSet<(u64, String)>>,
     pub discovery: Mutex<Discovery>,
@@ -123,6 +169,19 @@ pub fn now() -> i64 {
 }
 
 async fn bootstrap_spec(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
+    fetch_config(state, spec).await?;
+    info!(
+        repo = %spec.full_name(),
+        installation = spec.installation_id,
+        "repository bootstrapped"
+    );
+    Ok(())
+}
+
+/// Read `.github/anastome.yml`, persist the raw YAML in `REPOS`, and refresh
+/// the in-memory cache. This always hits GitHub; [`config_for`] decides whether
+/// the cache is still good.
+async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
     let content = state
         .github
         .file(
@@ -138,6 +197,13 @@ async fn bootstrap_spec(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
     let config = RepoConfig::parse(&yaml)
         .with_context(|| format!("parse {CONFIG_PATH} of {}", spec.full_name()))?;
 
+    // Keep `activated_at` across a refresh; only a newly discovered identity
+    // starts a fresh record.
+    let activated_at = state
+        .storage
+        .get_repo(spec.repo_id)
+        .context("read repo record")?
+        .map_or_else(now, |record| record.activated_at);
     state
         .storage
         .put_repo(
@@ -147,20 +213,22 @@ async fn bootstrap_spec(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
                 owner: spec.owner.clone(),
                 name: spec.name.clone(),
                 default_branch: spec.default_branch.clone(),
-                activated_at: now(),
+                activated_at,
                 config_sha: Some(content.sha.clone()),
                 config_yaml: Some(yaml),
                 updated_at: now(),
             },
         )
-        .context("persist repo")?;
-    state.configs.write().await.insert(spec.repo_id, config);
-    info!(
-        repo = %spec.full_name(),
-        installation = spec.installation_id,
-        "repository bootstrapped"
+        .context("persist repo config")?;
+    state.configs.write().await.insert(
+        spec.repo_id,
+        CachedConfig {
+            config: config.clone(),
+            fetched_at: Instant::now(),
+        },
     );
-    Ok(())
+    debug!(repo = %spec.full_name(), "repository config refreshed");
+    Ok(config)
 }
 
 /// Resolve any configured repository that is not in the current spec list.
@@ -281,12 +349,19 @@ async fn discover(state: &Arc<AppState>, discovery: &mut Discovery) {
 
     if complete {
         let ids: HashSet<u64> = installed.iter().map(|spec| spec.repo_id).collect();
-        let mut repos = state.repos.write().await;
-        let before = repos.len();
-        repos.retain(|spec| ids.contains(&spec.repo_id));
-        if repos.len() != before {
-            info!("removed repositories that are no longer installed");
+        {
+            let mut repos = state.repos.write().await;
+            let before = repos.len();
+            repos.retain(|spec| ids.contains(&spec.repo_id));
+            if repos.len() != before {
+                info!("removed repositories that are no longer installed");
+            }
         }
+        state
+            .configs
+            .write()
+            .await
+            .retain(|repo_id, _| ids.contains(repo_id));
     }
 
     if throttled {
@@ -410,27 +485,65 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) {
     }
 }
 
+/// The repository config, from the in-memory cache when it is still fresh.
+///
+/// A default-branch push invalidates it (see [`handle_push`]); `CONFIG_REFRESH`
+/// is the fallback for a missed delivery. Config changes are rare, so this
+/// removes one GitHub API call per repository from every reconcile.
 pub async fn config_for(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
-    let content = state
-        .github
-        .file(
-            spec.installation_id,
-            &spec.owner,
-            &spec.name,
-            CONFIG_PATH,
-            &spec.default_branch,
-        )
-        .await
-        .with_context(|| format!("fetch {CONFIG_PATH} from {}", spec.full_name()))?;
-    let yaml = decode_content(&content)?;
-    let config = RepoConfig::parse(&yaml)
-        .with_context(|| format!("parse {CONFIG_PATH} of {}", spec.full_name()))?;
-    state
-        .configs
-        .write()
-        .await
-        .insert(spec.repo_id, config.clone());
-    Ok(config)
+    let cached = {
+        let configs = state.configs.read().await;
+        configs.get(&spec.repo_id).cloned()
+    };
+    if let Some(cached) = cached
+        && cached.fresh(Instant::now())
+    {
+        return Ok(cached.config);
+    }
+    fetch_config(state, spec).await
+}
+
+/// Drop the cached config when the default branch moves. `config_for` reads
+/// `.github/anastome.yml` from that branch, so a push can change the base,
+/// dispatched workflows, or required checks. The reconcile triggered by the
+/// same webhook reads the new file.
+pub async fn handle_push(state: &AppState, payload: &Value) {
+    let Some(repo_id) = payload.pointer("/repository/id").and_then(Value::as_u64) else {
+        return;
+    };
+    let Some(reference) = payload.get("ref").and_then(Value::as_str) else {
+        return;
+    };
+    let default_branch = {
+        let repos = state.repos.read().await;
+        repos
+            .iter()
+            .find(|spec| spec.repo_id == repo_id)
+            .map(|spec| spec.default_branch.clone())
+    };
+    let Some(default_branch) = default_branch else {
+        return;
+    };
+    if reference.strip_prefix("refs/heads/") != Some(default_branch.as_str()) {
+        return;
+    }
+    if state.configs.write().await.remove(&repo_id).is_some() {
+        debug!(
+            repo_id,
+            branch = %default_branch,
+            "repository config cache invalidated"
+        );
+    }
+}
+
+/// The single owner of webhook- and tick-triggered reconciles.
+pub async fn run_reconciler(state: Arc<AppState>) {
+    loop {
+        state.reconcile.wait().await;
+        while state.reconcile.take() {
+            reconcile_all(state.clone()).await;
+        }
+    }
 }
 
 pub async fn reconcile_all(state: Arc<AppState>) {
@@ -3297,6 +3410,34 @@ mod tests {
         discovery.schedule_reset(None);
         assert!(!discovery.due(Instant::now()));
         assert!(discovery.due(Instant::now() + RATE_LIMIT_FALLBACK + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn cached_config_expires() {
+        let config = RepoConfig::parse(include_str!("../examples/config.example.yml")).unwrap();
+        let now = Instant::now();
+        let cached = CachedConfig {
+            config,
+            fetched_at: now,
+        };
+        assert!(cached.fresh(now));
+        assert!(!cached.fresh(now + CONFIG_REFRESH));
+    }
+
+    #[test]
+    fn reconcile_requests_coalesce() {
+        let request = ReconcileRequest::default();
+
+        // A burst collapses into one pass.
+        request.request();
+        request.request();
+        assert!(request.take());
+        assert!(!request.take());
+
+        // An event that arrives during a pass leaves exactly one more pending.
+        request.request();
+        assert!(request.take());
+        assert!(!request.take());
     }
 
     fn check(name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
