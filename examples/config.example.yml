@@ -37,17 +37,35 @@ ci:
   # Workflows the bot dispatches on the rebased head. The user is responsible
   # for adding `on: workflow_dispatch` to each of them.
   workflows:
-    - dev.yml
-  # Contexts that must succeed on the tested head SHA. They must be reported on
-  # the head, so they must come from a dispatched workflow (a pull_request
-  # workflow reports on refs/pull/N/merge instead).
-  #
-  # These are the job names in dev.yml: two from the build matrix, one from
-  # nix-build.
-  required_checks:
-    - ubuntu-latest-x86_64-unknown-linux-gnu-stable
-    - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
-    - Nix Build
+    - file: dev.yml
+      # Optional first-match-wins filter over the PR's changed files. `!`
+      # excludes; the first matching rule decides. An empty or omitted list
+      # always dispatches.
+      #
+      # Dispatch unless every changed file is under docs/:
+      # paths:
+      #   - '!docs/**'
+      #
+      # A list with only positive rules can never exclude anything and always
+      # dispatches; anastome logs a warning when it sees one. To dispatch only
+      # for src/, close the list with an exclusion:
+      # paths:
+      #   - 'src/**'
+      #   - '!**'
+      #
+      # Contexts that must succeed when this workflow is dispatched. They must
+      # be reported on the head, so they must come from a dispatched workflow
+      # (a pull_request workflow reports on refs/pull/N/merge instead).
+      #
+      # These are the job names in dev.yml: two from the build matrix, one from
+      # nix-build.
+      required_checks:
+        - ubuntu-latest-x86_64-unknown-linux-gnu-stable
+        - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
+        - Nix Build
+  # Contexts that are always required, regardless of path filters. Use this for
+  # third-party checks or checks produced by a `push` workflow.
+  required_checks: []
   # Must exceed the workflow's own timeout-minutes.
   timeout: 1h
 

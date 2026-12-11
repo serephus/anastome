@@ -122,11 +122,18 @@ labels:
   enabled: true
   prefix: anastome
 ci:
-  workflows: [dev.yml]
-  required_checks:
-    - ubuntu-latest-x86_64-unknown-linux-gnu-stable
-    - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
-    - Nix Build
+  workflows:
+    - file: dev.yml
+      # Optional: skip the dispatch when no changed file matches. First match
+      # wins; `!` excludes. An empty list always dispatches.
+      paths:
+        - '!docs/**'
+      required_checks:
+        - ubuntu-latest-x86_64-unknown-linux-gnu-stable
+        - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
+        - Nix Build
+  # Always required, regardless of path filters.
+  required_checks: []
   timeout: 1h
 ```
 
@@ -138,8 +145,9 @@ on:
   workflow_dispatch:
 ```
 
-Keep the job names identical to `ci.required_checks`. See
-`examples/workflow.example.yml`.
+Keep the job names identical to the workflow's `required_checks`. See
+`examples/workflow.example.yml`. GitHub does not evaluate `paths` for
+`workflow_dispatch`, so put path filters in `.github/anastome.yml`.
 
 ## 3. NixOS
 
@@ -243,7 +251,7 @@ details.
 | `GitHub API error (HTTP 404)` while listing installation repositories | the App is not installed on that repository/account, or the installation ID is stale |
 | `GitHub API error (HTTP 429)`, or 403 with `rate limit resets at ...` | API rate limit; wait for the reset or reduce the number of managed repositories/commands |
 | dispatch 404/422 | workflow has no `workflow_dispatch`, or wrong file name; the command reply repeats this hint |
-| checks never satisfied | required check is produced by a `pull_request` workflow (reports on `refs/pull/N/merge`) |
+| checks never satisfied | required check is produced by a `pull_request` workflow (reports on `refs/pull/N/merge`), or a check is in the always-required `ci.required_checks` while its workflow was skipped by `paths` |
 | push denied on a Dependabot PR | a ruleset on `dependabot/*` is blocking the App; narrow the ruleset |
 | queue stuck | `journalctl -u anastome`; a stale `ACTIVE` record is cleared on the next reconcile |
 | repo deleted/recreated or App reinstalled | adopted from the next webhook; a repo missing at startup is retried on the tick |

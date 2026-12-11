@@ -242,6 +242,39 @@ impl Git {
         Ok(id.to_owned())
     }
 
+    /// Paths changed by the PR, relative to its merge base. Renames are
+    /// reported as a deletion plus an addition, so both sides count.
+    pub async fn changed_paths(
+        &self,
+        mirror: &Path,
+        base_oid: &str,
+        head: &str,
+    ) -> Result<Vec<String>> {
+        let output = self
+            .local(mirror)
+            .args([
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                &format!("{base_oid}...{head}"),
+            ])
+            .out()
+            .await?;
+        if !output.status.success() {
+            bail!(
+                "git diff --name-only failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
     pub async fn is_linear(&self, mirror: &Path, base_oid: &str, head: &str) -> Result<bool> {
         let count = self
             .local(mirror)
@@ -457,7 +490,11 @@ mod tests {
     }
 
     fn commit(dir: &Path, file: &str, content: &str, message: &str) -> String {
-        std::fs::write(dir.join(file), content).unwrap();
+        let path = dir.join(file);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
         git(dir, &["add", file]);
         git(dir, &["commit", "-q", "-m", message]);
         git(dir, &["rev-parse", "HEAD"])
@@ -522,6 +559,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome, RebaseOutcome::Conflict);
+    }
+
+    #[tokio::test]
+    async fn changed_paths_follow_the_branch_diff() {
+        let repo = tempfile::tempdir().unwrap();
+        init(repo.path());
+        commit(repo.path(), "a.txt", "a", "A");
+        let base = commit(repo.path(), "keep.txt", "keep", "keep");
+        git(repo.path(), &["checkout", "-q", "-b", "feature", &base]);
+
+        git(repo.path(), &["mv", "a.txt", "b.txt"]);
+        commit(repo.path(), "src/main.rs", "x", "add");
+        std::fs::remove_file(repo.path().join("keep.txt")).unwrap();
+        git(repo.path(), &["add", "-A"]);
+        git(repo.path(), &["commit", "-q", "-m", "delete"]);
+        let head = git(repo.path(), &["rev-parse", "HEAD"]);
+        git(repo.path(), &["checkout", "-q", "main"]);
+
+        let git_root = tempfile::tempdir().unwrap();
+        let bot = Git::new(git_root.path()).unwrap();
+        let paths = bot.changed_paths(repo.path(), &base, &head).await.unwrap();
+
+        assert!(paths.contains(&"a.txt".to_owned()));
+        assert!(paths.contains(&"b.txt".to_owned()));
+        assert!(paths.contains(&"keep.txt".to_owned()));
+        assert!(paths.contains(&"src/main.rs".to_owned()));
     }
 
     #[tokio::test]

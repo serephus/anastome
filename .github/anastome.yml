@@ -14,12 +14,13 @@ committer:
   email: anastome@users.noreply.github.com
 
 ci:
-  workflows: [dev.yml]
-  required_checks:
-    - ubuntu-latest-x86_64-unknown-linux-gnu-stable
-    - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
-    - Nix Build
-    - cargo-deny
+  workflows:
+    - file: dev.yml
+      required_checks:
+        - ubuntu-latest-x86_64-unknown-linux-gnu-stable
+        - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
+        - Nix Build
+        - cargo-deny
   timeout: 1h
 
 limits:
