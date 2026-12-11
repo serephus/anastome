@@ -112,6 +112,11 @@ in the address bar after GitHub redirects back. Exchange it within an hour.
 Add `.github/anastome.yml` on the default branch. Start from
 `examples/config.example.yml`.
 
+If that file is missing or does not parse, anastome falls back to the config at
+the head of the PR it is processing. That lets a PR migrate the config schema
+before the new file is merged; it does not change the normal case, where the
+default-branch config governs every PR.
+
 ```yaml
 version: 1
 base: main

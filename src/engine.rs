@@ -162,6 +162,9 @@ pub struct AppState {
     pub bot_login: String,
     pub repos: RwLock<Vec<RepoSpec>>,
     pub configs: RwLock<HashMap<u64, CachedConfig>>,
+    /// Configs loaded from a PR head, keyed by `(repo_id, commit SHA)`. Only
+    /// used when the default-branch config is missing or invalid.
+    pub pr_configs: RwLock<HashMap<(u64, String), CachedConfig>>,
     pub reconcile: ReconcileRequest,
     /// Repositories whose managed labels have already been created.
     pub labels_ready: Mutex<HashSet<(u64, String)>>,
@@ -189,10 +192,15 @@ async fn bootstrap_spec(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
     Ok(())
 }
 
-/// Read `.github/anastome.yml`, persist the raw YAML in `REPOS`, and refresh
-/// the in-memory cache. This always hits GitHub; [`config_for`] decides whether
-/// the cache is still good.
-async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
+struct LoadedConfig {
+    config: RepoConfig,
+    sha: String,
+    yaml: String,
+}
+
+/// Read `.github/anastome.yml` from an arbitrary revision. Callers decide
+/// whether the result becomes the repository config or a PR-only fallback.
+async fn load_config(state: &AppState, spec: &RepoSpec, reference: &str) -> Result<LoadedConfig> {
     let content = state
         .github
         .file(
@@ -200,18 +208,33 @@ async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
             &spec.owner,
             &spec.name,
             CONFIG_PATH,
-            &spec.default_branch,
+            reference,
         )
         .await
-        .with_context(|| format!("fetch {CONFIG_PATH} from {}", spec.full_name()))?;
+        .with_context(|| format!("fetch {CONFIG_PATH} from {}@{reference}", spec.full_name()))?;
     let yaml = decode_content(&content).map_err(|err| {
-        anyhow::Error::new(InvalidConfig::new(format!("decode {CONFIG_PATH}: {err:#}")))
+        anyhow::Error::new(InvalidConfig::new(format!(
+            "decode {CONFIG_PATH} from {}@{reference}: {err:#}",
+            spec.full_name()
+        )))
     })?;
     let config = RepoConfig::parse(&yaml)
-        .with_context(|| format!("parse {CONFIG_PATH} of {}", spec.full_name()))?;
+        .with_context(|| format!("parse {CONFIG_PATH} of {}@{reference}", spec.full_name()))?;
     for warning in config.warnings() {
-        warn!(repo = %spec.full_name(), "{warning}");
+        warn!(repo = %spec.full_name(), reference, "{warning}");
     }
+    Ok(LoadedConfig {
+        config,
+        sha: content.sha,
+        yaml,
+    })
+}
+
+/// Read the default-branch config, persist the raw YAML in `REPOS`, and
+/// refresh the in-memory cache. This always hits GitHub; [`config_for`]
+/// decides whether the cache is still good.
+async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
+    let loaded = load_config(state, spec, &spec.default_branch).await?;
 
     // Keep `activated_at` across a refresh; only a newly discovered identity
     // starts a fresh record.
@@ -230,8 +253,8 @@ async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
                 name: spec.name.clone(),
                 default_branch: spec.default_branch.clone(),
                 activated_at,
-                config_sha: Some(content.sha.clone()),
-                config_yaml: Some(yaml),
+                config_sha: Some(loaded.sha),
+                config_yaml: Some(loaded.yaml),
                 updated_at: now(),
             },
         )
@@ -239,12 +262,88 @@ async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
     state.configs.write().await.insert(
         spec.repo_id,
         CachedConfig {
-            config: config.clone(),
+            config: loaded.config.clone(),
             fetched_at: Instant::now(),
         },
     );
     debug!(repo = %spec.full_name(), "repository config refreshed");
+    Ok(loaded.config)
+}
+
+/// The config at one PR head. It is keyed by commit SHA because the same
+/// commit always contains the same file, and a force-push gets a new key.
+async fn config_for_commit(
+    state: &AppState,
+    spec: &RepoSpec,
+    reference: &str,
+) -> Result<RepoConfig> {
+    let key = (spec.repo_id, reference.to_owned());
+    let now = Instant::now();
+    {
+        let cache = state.pr_configs.read().await;
+        if let Some(cached) = cache.get(&key)
+            && cached.fresh(now)
+        {
+            return Ok(cached.config.clone());
+        }
+    }
+    let loaded = load_config(state, spec, reference).await?;
+    let config = loaded.config;
+    let mut cache = state.pr_configs.write().await;
+    // The fallback is only active while the default-branch config is broken,
+    // so keep this cache small: entries only need to outlive a reconcile burst.
+    cache.retain(|_, cached| now.duration_since(cached.fetched_at) < CONFIG_REFRESH);
+    cache.insert(
+        key,
+        CachedConfig {
+            config: config.clone(),
+            fetched_at: now,
+        },
+    );
     Ok(config)
+}
+
+/// Whether a failure loading the default-branch config should make anastome
+/// try the PR head instead: the file is absent or exists but is unusable.
+fn config_fallback_eligible(err: &anyhow::Error) -> bool {
+    invalid_config(err).is_some() || error_status(err) == Some(404)
+}
+
+/// Resolve the config for one PR. Normally this is the default-branch config.
+/// When that is missing or invalid, use the config at the PR head so a PR can
+/// migrate the schema before it lands on the default branch.
+async fn config_for_pr(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    head_sha: Option<&str>,
+) -> Result<RepoConfig> {
+    match config_for(state, spec).await {
+        Ok(config) => Ok(config),
+        Err(base_err) if config_fallback_eligible(&base_err) => {
+            let sha = match head_sha {
+                Some(sha) => sha.to_owned(),
+                None => {
+                    state
+                        .github
+                        .pull(spec.installation_id, &spec.owner, &spec.name, number)
+                        .await
+                        .with_context(|| format!("resolve PR #{number} head config"))?
+                        .head
+                        .sha
+                }
+            };
+            match config_for_commit(state, spec, &sha).await {
+                Ok(config) => Ok(config),
+                // A broken file on the PR head is what the author needs to fix.
+                Err(head_err) if invalid_config(&head_err).is_some() => Err(head_err),
+                // The PR head has no config either. Report the original
+                // default-branch failure, which is the actionable one.
+                Err(_) => Err(base_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Resolve any configured repository that is not in the current spec list.
@@ -347,6 +446,22 @@ async fn discover(state: &Arc<AppState>, discovery: &mut Discovery) {
                     repo = %spec.full_name(),
                     installation = spec.installation_id,
                     "repository discovered"
+                );
+            }
+            Err(err) if invalid_config(&err).is_some() => {
+                // The repository opted in with a file that this version cannot
+                // read. Keep it managed so reconcile can use the config at each
+                // PR head; a migration PR can run before the file lands on the
+                // default branch.
+                let mut repos = state.repos.write().await;
+                if !repos.iter().any(|repo| repo.repo_id == spec.repo_id) {
+                    repos.push(spec.clone());
+                }
+                warn!(
+                    repo = %spec.full_name(),
+                    installation = spec.installation_id,
+                    error = %error_chain(&err),
+                    "repository discovered with invalid default config; using pull request configs"
                 );
             }
             Err(err) => {
@@ -453,9 +568,8 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) -> Optio
                 *current = spec.clone();
             }
         }
-        if let Err(err) = bootstrap_spec(state, &spec).await {
-            log_bootstrap_failure(&spec, &err, "bootstrap after webhook failed");
-            return Some(ConfigProblem { spec, error: err });
+        if let Some(problem) = bootstrap_webhook_spec(state, &spec, payload).await {
+            return Some(problem);
         }
         return None;
     }
@@ -470,8 +584,8 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) -> Optio
         installation_id,
         default_branch: default_branch.unwrap_or("main").to_owned(),
     };
-    match bootstrap_spec(state, &spec).await {
-        Ok(()) => {
+    match bootstrap_webhook_spec(state, &spec, payload).await {
+        None => {
             let mut repos = state.repos.write().await;
             if !repos.iter().any(|repo| repo.repo_id == spec.repo_id) {
                 repos.push(spec.clone());
@@ -483,11 +597,75 @@ pub async fn adopt_webhook_repo(state: &Arc<AppState>, payload: &Value) -> Optio
             );
             None
         }
-        Err(err) => {
-            log_bootstrap_failure(&spec, &err, "no usable config; not managing");
-            Some(ConfigProblem { spec, error: err })
+        Some(problem) => Some(problem),
+    }
+}
+
+/// Bootstrap from the default branch. If that config is missing or invalid,
+/// try the config at this PR's head instead, so a PR that migrates the schema
+/// can run before the new file lands on the default branch.
+async fn bootstrap_webhook_spec(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    payload: &Value,
+) -> Option<ConfigProblem> {
+    let base_err = match bootstrap_spec(state, spec).await {
+        Ok(()) => return None,
+        Err(err) => err,
+    };
+    if config_fallback_eligible(&base_err)
+        && let Some(reference) = payload_config_revision(state, spec, payload).await
+    {
+        match config_for_commit(state, spec, &reference).await {
+            Ok(_) => {
+                info!(
+                    repo = %spec.full_name(),
+                    reference,
+                    "repository bootstrapped from pull request config"
+                );
+                return None;
+            }
+            Err(head_err) if invalid_config(&head_err).is_some() => {
+                log_bootstrap_failure(spec, &head_err, "no usable pull request config");
+                return Some(ConfigProblem {
+                    spec: spec.clone(),
+                    error: head_err,
+                });
+            }
+            Err(_) => {}
         }
     }
+    log_bootstrap_failure(spec, &base_err, "no usable config; not managing");
+    Some(ConfigProblem {
+        spec: spec.clone(),
+        error: base_err,
+    })
+}
+
+/// The commit whose `.github/anastome.yml` represents this PR. A pull_request
+/// payload carries it directly; otherwise resolve the PR number.
+async fn payload_config_revision(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    payload: &Value,
+) -> Option<String> {
+    for path in [
+        "/pull_request/head/sha",
+        "/check_run/head_sha",
+        "/check_suite/head_sha",
+        "/workflow_run/head_sha",
+    ] {
+        if let Some(sha) = payload.pointer(path).and_then(Value::as_str) {
+            return Some(sha.to_owned());
+        }
+    }
+    let number = *payload_pull_requests(payload).first()?;
+    state
+        .github
+        .pull(spec.installation_id, &spec.owner, &spec.name, number)
+        .await
+        .ok()
+        .map(|pull| pull.head.sha)
 }
 
 /// A missing `.github/anastome.yml` is an opt-out, but an existing file that
@@ -523,99 +701,113 @@ pub async fn report_config_problem(state: &Arc<AppState>, payload: &Value, probl
         return;
     }
     let detail = error_chain(&problem.error);
-    let body = config_error_body(&problem.spec, &detail);
+    let body = config_error_body(&detail);
 
     // Serialise the whole check/post/store sequence: check_run and
     // workflow_run deliveries for the same PR often arrive concurrently.
     let _guard = state.config_notices.lock().await;
     for number in numbers {
-        let previous = match state.storage.config_notice(problem.spec.repo_id, number) {
-            Ok(previous) => previous,
-            Err(err) => {
-                warn!(
-                    repo = %problem.spec.full_name(),
-                    pr = number,
-                    error = %error_chain(&err),
-                    "cannot read config notice"
-                );
-                continue;
-            }
-        };
-        if previous
-            .as_ref()
-            .is_some_and(|notice| notice.error == detail)
-        {
-            continue;
-        }
+        post_config_notice(state, &problem.spec, number, &detail, &body).await;
+    }
+}
 
-        match state
-            .github
-            .comment(
-                problem.spec.installation_id,
-                &problem.spec.owner,
-                &problem.spec.name,
-                number,
-                &body,
-            )
-            .await
-        {
-            Ok(id) => {
-                // A different error on the same PR replaces the old comment
-                // rather than leaving two contradictory explanations.
-                if let Some(comment_id) = previous.and_then(|notice| notice.comment_id)
-                    && let Err(err) = state
-                        .github
-                        .delete_comment(
-                            problem.spec.installation_id,
-                            &problem.spec.owner,
-                            &problem.spec.name,
-                            comment_id,
-                        )
-                        .await
-                {
-                    warn!(
-                        repo = %problem.spec.full_name(),
-                        pr = number,
-                        comment = comment_id,
-                        error = %error_chain(&err),
-                        "cannot delete stale config notice"
-                    );
-                }
-                if let Err(err) = state.storage.put_config_notice(
-                    problem.spec.repo_id,
-                    number,
-                    &ConfigNoticeRecord {
-                        error: detail.clone(),
-                        comment_id: Some(id),
-                        updated_at: now(),
-                    },
-                ) {
-                    warn!(
-                        repo = %problem.spec.full_name(),
-                        pr = number,
-                        error = %error_chain(&err),
-                        "cannot record config notice"
-                    );
-                }
-                info!(
-                    repo = %problem.spec.full_name(),
+async fn report_config_problem_on(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    err: &anyhow::Error,
+) {
+    if invalid_config(err).is_none() {
+        return;
+    }
+    let detail = error_chain(err);
+    let body = config_error_body(&detail);
+    let _guard = state.config_notices.lock().await;
+    post_config_notice(state, spec, number, &detail, &body).await;
+}
+
+async fn post_config_notice(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    detail: &str,
+    body: &str,
+) {
+    let previous = match state.storage.config_notice(spec.repo_id, number) {
+        Ok(previous) => previous,
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                error = %error_chain(&err),
+                "cannot read config notice"
+            );
+            return;
+        }
+    };
+    if previous
+        .as_ref()
+        .is_some_and(|notice| notice.error == detail)
+    {
+        return;
+    }
+
+    match state
+        .github
+        .comment(spec.installation_id, &spec.owner, &spec.name, number, body)
+        .await
+    {
+        Ok(id) => {
+            // A different error on the same PR replaces the old comment
+            // rather than leaving two contradictory explanations.
+            if let Some(comment_id) = previous.and_then(|notice| notice.comment_id)
+                && let Err(err) = state
+                    .github
+                    .delete_comment(spec.installation_id, &spec.owner, &spec.name, comment_id)
+                    .await
+            {
+                warn!(
+                    repo = %spec.full_name(),
                     pr = number,
-                    "posted repository configuration error"
+                    comment = comment_id,
+                    error = %error_chain(&err),
+                    "cannot delete stale config notice"
                 );
             }
-            Err(err) => {
+            if let Err(err) = state.storage.put_config_notice(
+                spec.repo_id,
+                number,
+                &ConfigNoticeRecord {
+                    error: detail.to_owned(),
+                    comment_id: Some(id),
+                    updated_at: now(),
+                },
+            ) {
                 warn!(
-                    repo = %problem.spec.full_name(),
+                    repo = %spec.full_name(),
                     pr = number,
                     error = %error_chain(&err),
-                    "cannot post repository configuration error"
+                    "cannot record config notice"
                 );
             }
+            info!(
+                repo = %spec.full_name(),
+                pr = number,
+                "posted repository configuration error"
+            );
+        }
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                pr = number,
+                error = %error_chain(&err),
+                "cannot post repository configuration error"
+            );
         }
     }
 }
 
-/// Re-read the cached config for a repository that is already managed. This
+/// Re-read the effective config for a repository that is already managed. This
 /// catches a config that became invalid after startup (for example a push to
 /// the default branch), where adoption returns early without fetching.
 pub async fn report_managed_config_problem(state: &Arc<AppState>, payload: &Value) {
@@ -637,12 +829,17 @@ pub async fn report_managed_config_problem(state: &Arc<AppState>, payload: &Valu
     let Some(spec) = spec else {
         return;
     };
-    // `config_for` normally serves the in-memory cache; only a default-branch
-    // push or the five-minute refresh reaches GitHub.
-    if let Err(err) = config_for(state, &spec).await
-        && invalid_config(&err).is_some()
-    {
-        report_config_problem(state, payload, ConfigProblem { spec, error: err }).await;
+    let head_sha = payload
+        .pointer("/pull_request/head/sha")
+        .and_then(Value::as_str);
+    for number in payload_pull_requests(payload) {
+        match config_for_pr(state, &spec, number, head_sha).await {
+            Ok(_) => {}
+            Err(err) if invalid_config(&err).is_some() => {
+                report_config_problem_on(state, &spec, number, &err).await;
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -679,13 +876,12 @@ fn payload_pull_requests(payload: &Value) -> Vec<u64> {
     numbers
 }
 
-fn config_error_body(spec: &RepoSpec, detail: &str) -> String {
+fn config_error_body(detail: &str) -> String {
     format!(
-        "anastome: `.github/anastome.yml` on `{branch}` is invalid, so this pull request is not being managed.\n\n\
+        "anastome: cannot use `.github/anastome.yml`, so this pull request is not being managed.\n\n\
          ```text\n{detail}\n```\n\n\
-         Fix the file on `{branch}` and push. anastome reloads it automatically. \
-         See `examples/config.example.yml` in the anastome repository for the expected format.",
-        branch = spec.default_branch,
+         Fix the file on the default branch or on this pull request's branch and push. \
+         anastome reloads it automatically. See `examples/config.example.yml` in the anastome repository for the expected format."
     )
 }
 
@@ -789,7 +985,18 @@ async fn note_rate_limit(state: &AppState, err: &anyhow::Error) -> bool {
 }
 
 async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
-    let config = config_for(state, spec).await?;
+    let base_config = match config_for(state, spec).await {
+        Ok(config) => Some(config),
+        Err(err) if config_fallback_eligible(&err) => {
+            warn!(
+                repo = %spec.full_name(),
+                error = %error_chain(&err),
+                "default-branch config unavailable; using pull request head configs"
+            );
+            None
+        }
+        Err(err) => return Err(err),
+    };
     let token = state.github.token(spec.installation_id).await?;
     let mirror = state
         .git
@@ -801,18 +1008,57 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
         .fetch(&mirror, &token)
         .await
         .with_context(|| format!("fetch {}", spec.full_name()))?;
-    let base_oid = state
-        .git
-        .remote_tip(&mirror, &config.base)
-        .await
-        .with_context(|| format!("resolve {}/{}", spec.full_name(), config.base))?;
-
+    let base = base_config.as_ref().map(|config| config.base.as_str());
     let pulls = state
         .github
-        .open_pulls(spec.installation_id, &spec.owner, &spec.name, &config.base)
+        .open_pulls(spec.installation_id, &spec.owner, &spec.name, base)
         .await?;
 
     for pull in &pulls {
+        let config = match &base_config {
+            Some(config) => config.clone(),
+            None => match config_for_commit(state, spec, &pull.head.sha).await {
+                Ok(config) => config,
+                Err(err) if invalid_config(&err).is_some() => {
+                    report_config_problem_on(state, spec, pull.number, &err).await;
+                    continue;
+                }
+                Err(err) if error_status(&err) == Some(404) => {
+                    debug!(
+                        repo = %spec.full_name(),
+                        pr = pull.number,
+                        "pull request head has no config; skipping in fallback mode"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    warn!(
+                        repo = %spec.full_name(),
+                        pr = pull.number,
+                        error = %error_chain(&err),
+                        "cannot load pull request head config"
+                    );
+                    continue;
+                }
+            },
+        };
+        // In fallback mode the payload contains PRs for every base; only take
+        // the ones whose own head config says they belong to this base.
+        if pull.base.r#ref.as_deref() != Some(config.base.as_str()) {
+            continue;
+        }
+        let base_oid = match state.git.remote_tip(&mirror, &config.base).await {
+            Ok(oid) => oid,
+            Err(err) => {
+                warn!(
+                    repo = %spec.full_name(),
+                    base = %config.base,
+                    error = %error_chain(&err),
+                    "cannot resolve base for pull request"
+                );
+                continue;
+            }
+        };
         if let Err(err) = reconcile_pull(state, spec, &config, &mirror, &base_oid, pull).await {
             warn!(
                 repo = %spec.full_name(),
@@ -827,7 +1073,7 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
     // A user run can outlive its PR. Report it instead of leaving the watch and
     // the transient "dispatched CI" comment behind.
     let open: HashSet<u64> = pulls.iter().map(|pull| pull.number).collect();
-    for (number, _) in state.storage.list_watches(spec.repo_id)? {
+    for (number, watch) in state.storage.list_watches(spec.repo_id)? {
         if open.contains(&number) {
             continue;
         }
@@ -839,24 +1085,47 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
         if still_open {
             continue;
         }
+        let config = match &base_config {
+            Some(config) => config.clone(),
+            None => match config_for_commit(state, spec, &watch.head_sha).await {
+                Ok(config) => config,
+                Err(err) => {
+                    warn!(
+                        repo = %spec.full_name(),
+                        pr = number,
+                        error = %error_chain(&err),
+                        "cannot load config for user run"
+                    );
+                    continue;
+                }
+            },
+        };
         if let Err(err) = report_user_run(state, spec, &config, number, true).await {
             warn!(repo = %spec.full_name(), pr = number, error = %error_chain(&err), "cannot close user-run watch");
         }
     }
 
     // Recovery: never let a stale ACTIVE record block the queue.
-    if let Some(number) = state.storage.active(spec.repo_id, &config.base)? {
+    let active = match &base_config {
+        Some(config) => state
+            .storage
+            .active(spec.repo_id, &config.base)?
+            .map(|number| vec![(config.base.clone(), number)])
+            .unwrap_or_default(),
+        None => state.storage.list_active(spec.repo_id)?,
+    };
+    for (base, number) in active {
         let stale = match state.storage.get_pr(spec.repo_id, number)? {
             Some(pr) => !pr.state()?.is_active(),
             None => true,
         };
         if stale {
-            warn!(repo = %spec.full_name(), pr = number, "clearing stale active attempt");
-            state.storage.clear_active(spec.repo_id, &config.base)?;
+            warn!(repo = %spec.full_name(), pr = number, %base, "clearing stale active attempt");
+            state.storage.clear_active(spec.repo_id, &base)?;
         }
     }
 
-    advance(state, spec, &config, &mirror)
+    advance(state, spec, base_config.as_ref(), &mirror)
         .await
         .with_context(|| format!("advance {} queue", spec.full_name()))
 }
@@ -1665,30 +1934,49 @@ async fn dependency_status(
     Ok(status)
 }
 
-async fn advance(
+async fn next_queued_fallback(
     state: &Arc<AppState>,
     spec: &RepoSpec,
-    config: &RepoConfig,
-    mirror: &std::path::Path,
-) -> Result<()> {
-    if let Some(number) = state.storage.active(spec.repo_id, &config.base)? {
-        let pr = state
-            .storage
-            .get_pr(spec.repo_id, number)?
-            .context("active PR disappeared")?;
-        return step(state, spec, config, mirror, number, pr)
-            .await
-            .with_context(|| format!("advance PR #{number}"));
-    }
+) -> Result<Option<(u64, PrRecord, RepoConfig)>> {
+    let mut queued: Vec<(u64, PrRecord)> = state
+        .storage
+        .list_prs(spec.repo_id)?
+        .into_iter()
+        .filter(|(_, pr)| pr.state == State::Queued.as_u8())
+        .collect();
+    queued.sort_unstable_by_key(|(number, pr)| (pr.enqueued_at, *number));
 
     let mut dependency_cache = HashMap::new();
-    let mut next = None;
-    for (number, pr) in state.storage.queued(spec.repo_id, &config.base)? {
-        match dependency_status(state, spec, number, &mut dependency_cache).await? {
-            DependencyStatus::Satisfied => {
-                next = Some((number, pr));
-                break;
+    for (number, pr) in queued {
+        let config = match config_for_commit(state, spec, &pr.head_sha).await {
+            Ok(config) => config,
+            Err(err) if invalid_config(&err).is_some() => {
+                report_config_problem_on(state, spec, number, &err).await;
+                continue;
             }
+            Err(err) if error_status(&err) == Some(404) => {
+                debug!(
+                    repo = %spec.full_name(),
+                    pr = number,
+                    "queued PR has no config at its head; skipping"
+                );
+                continue;
+            }
+            Err(err) => {
+                warn!(
+                    repo = %spec.full_name(),
+                    pr = number,
+                    error = %error_chain(&err),
+                    "cannot load config for queued PR"
+                );
+                continue;
+            }
+        };
+        if config.base != pr.base {
+            continue;
+        }
+        match dependency_status(state, spec, number, &mut dependency_cache).await? {
+            DependencyStatus::Satisfied => return Ok(Some((number, pr, config))),
             DependencyStatus::Waiting(on) => {
                 debug!(
                     repo = %spec.full_name(),
@@ -1708,8 +1996,100 @@ async fn advance(
             }
         }
     }
-    let Some((number, pr)) = next else {
-        return Ok(());
+    Ok(None)
+}
+
+async fn advance(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    base_config: Option<&RepoConfig>,
+    mirror: &std::path::Path,
+) -> Result<()> {
+    let (number, pr, config) = if let Some(config) = base_config {
+        if let Some(number) = state.storage.active(spec.repo_id, &config.base)? {
+            let pr = state
+                .storage
+                .get_pr(spec.repo_id, number)?
+                .context("active PR disappeared")?;
+            return step(state, spec, config, mirror, number, pr)
+                .await
+                .with_context(|| format!("advance PR #{number}"));
+        }
+
+        let mut dependency_cache = HashMap::new();
+        let mut next = None;
+        for (number, pr) in state.storage.queued(spec.repo_id, &config.base)? {
+            match dependency_status(state, spec, number, &mut dependency_cache).await? {
+                DependencyStatus::Satisfied => {
+                    next = Some((number, pr));
+                    break;
+                }
+                DependencyStatus::Waiting(on) => {
+                    debug!(
+                        repo = %spec.full_name(),
+                        pr = number,
+                        dependency = on,
+                        "PR is waiting for its dependency"
+                    );
+                }
+                DependencyStatus::Broken(on) => {
+                    fail(
+                        state,
+                        spec,
+                        number,
+                        &format!("dependency #{on} was closed without merging"),
+                    )
+                    .await;
+                }
+            }
+        }
+        let Some((number, pr)) = next else {
+            return Ok(());
+        };
+        (number, pr, config.clone())
+    } else {
+        // A leftover active attempt may be on any base. Resolve its own head
+        // config before stepping it.
+        for (base, number) in state.storage.list_active(spec.repo_id)? {
+            let pr = state
+                .storage
+                .get_pr(spec.repo_id, number)?
+                .context("active PR disappeared")?;
+            let config = match config_for_commit(state, spec, &pr.head_sha).await {
+                Ok(config) => config,
+                Err(err) if invalid_config(&err).is_some() => {
+                    report_config_problem_on(state, spec, number, &err).await;
+                    state.storage.clear_active(spec.repo_id, &base)?;
+                    continue;
+                }
+                Err(err) if error_status(&err) == Some(404) => {
+                    warn!(
+                        repo = %spec.full_name(),
+                        pr = number,
+                        "active PR has no config at its head; clearing active attempt"
+                    );
+                    state.storage.clear_active(spec.repo_id, &base)?;
+                    continue;
+                }
+                Err(err) => {
+                    warn!(
+                        repo = %spec.full_name(),
+                        pr = number,
+                        error = %error_chain(&err),
+                        "cannot load config for active PR"
+                    );
+                    continue;
+                }
+            };
+            return step(state, spec, &config, mirror, number, pr)
+                .await
+                .with_context(|| format!("advance PR #{number}"));
+        }
+
+        let Some((number, pr, config)) = next_queued_fallback(state, spec).await? else {
+            return Ok(());
+        };
+        (number, pr, config)
     };
     let token = state.github.token(spec.installation_id).await?;
     let base_oid = state
@@ -1772,7 +2152,7 @@ async fn advance(
         .storage
         .get_pr(spec.repo_id, number)?
         .context("PR disappeared")?;
-    step(state, spec, config, mirror, number, pr)
+    step(state, spec, &config, mirror, number, pr)
         .await
         .with_context(|| format!("advance PR #{number}"))
 }
@@ -2382,7 +2762,10 @@ pub async fn handle_closed(state: Arc<AppState>, payload: &Value) {
     let Some(spec) = spec else {
         return;
     };
-    let config = match config_for(&state, &spec).await {
+    let head_sha = payload
+        .pointer("/pull_request/head/sha")
+        .and_then(Value::as_str);
+    let config = match config_for_pr(&state, &spec, number, head_sha).await {
         Ok(config) => config,
         Err(err) => {
             warn!(
@@ -2575,7 +2958,7 @@ pub async fn handle_comment(state: Arc<AppState>, payload: Value) -> Result<()> 
     let Some(spec) = spec else {
         return Ok(());
     };
-    let config = config_for(&state, &spec)
+    let config = config_for_pr(&state, &spec, number, None)
         .await
         .with_context(|| format!("load config for {} PR #{number}", spec.full_name()))?;
 
@@ -3502,18 +3885,19 @@ mod tests {
     }
 
     #[test]
-    fn config_error_body_shows_detail_and_branch() {
-        let spec = RepoSpec {
-            repo_id: 1,
-            owner: "serephus".into(),
-            name: "nyx".into(),
-            installation_id: 2,
-            default_branch: "main".into(),
-        };
-        let body = config_error_body(&spec, "invalid type: string");
-        assert!(body.contains("`main`"));
+    fn config_error_body_shows_detail_and_fix_hint() {
+        let body = config_error_body("invalid type: string");
+        assert!(body.contains("`.github/anastome.yml`"));
         assert!(body.contains("invalid type: string"));
         assert!(body.contains("examples/config.example.yml"));
+    }
+
+    #[test]
+    fn invalid_config_is_fallback_eligible() {
+        let err = anyhow::Error::new(InvalidConfig::new("bad schema"));
+        assert!(config_fallback_eligible(&err));
+        let err = anyhow::anyhow!("network failure");
+        assert!(!config_fallback_eligible(&err));
     }
 
     #[test]

@@ -360,7 +360,7 @@ impl Github {
         installation_id: u64,
         owner: &str,
         repo: &str,
-        base: &str,
+        base: Option<&str>,
     ) -> Result<Vec<PullRequest>> {
         let client = self.client(installation_id).await?;
         let mut pulls = Vec::new();
@@ -368,13 +368,21 @@ impl Github {
         loop {
             let mut params = HashMap::new();
             params.insert("state", "open".to_owned());
-            params.insert("base", base.to_owned());
+            if let Some(base) = base {
+                params.insert("base", base.to_owned());
+            }
             params.insert("per_page", "100".to_owned());
             params.insert("page", page.to_string());
             let batch: Vec<PullRequest> = client
                 .get(format!("/repos/{owner}/{repo}/pulls"), Some(&params))
                 .await
-                .with_context(|| format!("list open pulls for {owner}/{repo} (base {base})"))?;
+                .with_context(|| {
+                    format!(
+                        "list open pulls for {owner}/{repo}{}",
+                        base.map(|base| format!(" (base {base})"))
+                            .unwrap_or_default()
+                    )
+                })?;
             let empty = batch.is_empty();
             pulls.extend(batch);
             if empty || pulls.len() >= 500 || page >= 5 {
