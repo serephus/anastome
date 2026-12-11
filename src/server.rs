@@ -113,6 +113,12 @@ async fn webhook(
     info!(kind = %kind, delivery = %delivery, repo_id, "webhook accepted");
     let state = state.clone();
     tokio::spawn(async move {
+        // A default-branch push can change `.github/anastome.yml`; drop the
+        // cached copy before adopting/routing so this reconcile reads it.
+        if kind == "push" {
+            engine::handle_push(&state, &payload).await;
+        }
+
         // Adopt a recreated repository or a changed installation before routing
         // the event; otherwise the stale id is silently ignored.
         engine::adopt_webhook_repo(&state, &payload).await;
@@ -147,7 +153,9 @@ async fn webhook(
             && matches!(action, "labeled" | "unlabeled")
             && payload["sender"]["login"].as_str() == Some(state.bot_login.as_str());
         if !own_label_change {
-            engine::reconcile_all(state).await;
+            // A CI run can deliver dozens of events in a few seconds. Coalesce
+            // them into one reconcile instead of one full API pass per event.
+            state.reconcile.request();
         }
     });
 

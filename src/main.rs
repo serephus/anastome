@@ -63,6 +63,7 @@ async fn main() -> Result<()> {
         ),
         repos: RwLock::new(Vec::new()),
         configs: Default::default(),
+        reconcile: Default::default(),
         labels_ready: Default::default(),
         discovery: Default::default(),
         lock: Default::default(),
@@ -74,6 +75,9 @@ async fn main() -> Result<()> {
     // after a backoff, and installation webhooks trigger it directly.
     engine::discover_repos(&state).await;
 
+    // One worker owns every reconcile; webhooks and the tick only wake it.
+    tokio::spawn(engine::run_reconciler(state.clone()));
+
     // A periodic tick repairs missed webhooks and advances in-flight attempts.
     let tick_state = state.clone();
     tokio::spawn(async move {
@@ -81,20 +85,25 @@ async fn main() -> Result<()> {
         loop {
             interval.tick().await;
             engine::maybe_discover_repos(&tick_state).await;
-            engine::reconcile_all(tick_state.clone()).await;
+            tick_state.reconcile.request();
         }
     });
 
     // Log the configs that loaded; missing repositories are retried by discovery.
     {
         let specs = state.repos.read().await;
-        for (id, config) in state.configs.read().await.iter() {
+        for (id, cached) in state.configs.read().await.iter() {
             let name = specs
                 .iter()
                 .find(|spec| spec.repo_id == *id)
                 .map(|spec| spec.full_name())
                 .unwrap_or_else(|| id.to_string());
-            tracing::info!(repo = %name, repo_id = id, base = %config.base, "config loaded");
+            tracing::info!(
+                repo = %name,
+                repo_id = id,
+                base = %cached.config.base,
+                "config loaded"
+            );
         }
     }
 

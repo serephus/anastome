@@ -652,6 +652,14 @@ discovery and reconciliation until the advertised reset. Without this, every
 webhook and tick retries immediately, fills the log, and keeps the quota
 exhausted.
 
+Webhook events only set a dirty flag for a single reconciler task; a burst
+collapses into one pass plus one more if events arrived while it was working.
+The parsed config is cached in memory and the raw YAML/SHA is kept in `REPOS`.
+A push to the repository's default branch invalidates the cache immediately;
+`CONFIG_REFRESH` (5 min) is the fallback for a missed webhook. Together these
+remove the per-event discovery and per-repository config GETs that previously
+drained the installation quota.
+
 ## 16. Security
 
 - Never checks out or executes PR code; git metadata operations only.
@@ -798,9 +806,9 @@ Deviations from the target design:
   Repositories are processed serially; the state machine and `ACTIVE` guard
   still enforce I2.
 - **No sticky comment editing.** Commands and failures create plain comments.
-- **No incremental webhook pipeline.** Every non-command webhook triggers a
-  full reconcile, except anastome's own `labeled`/`unlabeled` events; the 45 s
-  tick is the fallback.
+- **No incremental webhook pipeline.** Every non-command webhook requests a
+  full reconcile, coalesced by a single worker, except anastome's own
+  `labeled`/`unlabeled` events; the 45 s tick is the fallback.
 - **No review/approval feature.** As specified, the enqueue command is the
   approval.
 - **`run` has a cooldown but no outstanding-run cap.**
