@@ -520,6 +520,12 @@ and does not gate merges: it is a post-hoc tripwire, not a control.
 `.github/anastome.yml` on the base branch, re-read on base pushes and every 5
 minutes (ETag cache). Unknown keys are a hard error.
 
+The one exception is migration: if the default-branch config is missing or
+invalid, anastome uses the config at a PR's head for that PR. This lets a PR
+that changes the config schema run before the new file lands on the default
+branch; the fallback is per PR and disappears as soon as the default-branch
+config parses again.
+
 ```yaml
 version: 1
 base: main
@@ -579,8 +585,9 @@ Logins are compared case-insensitively; numeric ids are stored.
 `limits.max_queue` stops auto-enqueueing new PRs above the cap (and says so),
 while existing entries drain.
 
-Invalid config keeps the last good value and comments on `main`; a repo with no
-valid config is left alone.
+Invalid config keeps the last good value and comments on the affected PR. If no
+default-branch value is usable, reconcile uses each PR head's config; a PR with
+no config anywhere is left alone.
 
 ## 12. GitHub App
 
@@ -698,6 +705,9 @@ drained the installation quota.
 - Command permissions come from the GitHub role API, fail closed.
 - The dispatched workflow runs the PR's version of the workflow file. Only
   trusted PRs (auto-authors or a write-access enqueue) reach that point.
+- The default-branch config governs the repo. The PR-head fallback only applies
+  when that config is already missing or invalid, so a migration PR can run; it
+  is not a way for a normal PR to rewrite its own gate.
 - `enqueue` by someone else does not let a fork PR in: I1 still requires a
   same-repo branch.
 

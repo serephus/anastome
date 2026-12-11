@@ -398,6 +398,22 @@ impl Storage {
         Ok(active.get(&key)?.map(|v| v.value()))
     }
 
+    /// Every active base for a repository. Used when the config fallback means
+    /// the active attempt may not be on a single known base.
+    pub fn list_active(&self, repo_id: u64) -> Result<Vec<(String, u64)>> {
+        let txn = self.db.begin_read()?;
+        let active = txn.open_table(ACTIVE)?;
+        let mut out = Vec::new();
+        for entry in active.iter()? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key.repo_id == repo_id {
+                out.push((key.base, value.value()));
+            }
+        }
+        Ok(out)
+    }
+
     /// Drop a stale ACTIVE record (recovery only).
     pub fn clear_active(&self, repo_id: u64, base: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
@@ -1170,11 +1186,13 @@ mod tests {
         storage.put_pr(1, 2, &pr("main")).unwrap();
 
         storage.begin_attempt(1, 1, "b", "h", "t", now()).unwrap();
+        assert_eq!(storage.list_active(1).unwrap(), vec![("main".into(), 1)]);
         assert!(storage.begin_attempt(1, 2, "b", "h", "t", now()).is_err());
         storage
             .finish_attempt(1, 1, State::Failed, Some("failure"), None, now())
             .unwrap();
         storage.begin_attempt(1, 2, "b", "h", "t", now()).unwrap();
+        assert_eq!(storage.list_active(1).unwrap(), vec![("main".into(), 2)]);
     }
 
     #[test]
