@@ -13,6 +13,7 @@
     "issues": "write",
     "actions": "write",
     "checks": "write",
+    "statuses": "write",
     "metadata": "read"
   },
   "default_events": [
