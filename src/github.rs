@@ -101,6 +101,8 @@ pub struct CheckRun {
     #[serde(default)]
     pub html_url: Option<String>,
     #[serde(default)]
+    pub details_url: Option<String>,
+    #[serde(default)]
     pub completed_at: Option<String>,
     #[serde(default)]
     pub app: Option<CheckApp>,
@@ -114,6 +116,11 @@ pub struct CheckRuns {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreatedCheckRun {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreatedStatus {
     pub id: u64,
 }
 
@@ -529,6 +536,34 @@ impl Github {
                     run.name, run.head_sha, run.owner, run.repo
                 )
             })?;
+        Ok(created.id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_status(
+        &self,
+        installation_id: u64,
+        owner: &str,
+        repo: &str,
+        sha: &str,
+        context: &str,
+        state: &str,
+        target_url: Option<&str>,
+        description: &str,
+    ) -> Result<u64> {
+        let client = self.client(installation_id).await?;
+        let mut body = serde_json::json!({
+            "state": state,
+            "context": context,
+            "description": description,
+        });
+        if let Some(target_url) = target_url {
+            body["target_url"] = serde_json::Value::String(target_url.to_owned());
+        }
+        let created: CreatedStatus = client
+            .post(format!("/repos/{owner}/{repo}/statuses/{sha}"), Some(&body))
+            .await
+            .with_context(|| format!("create status {context} on {sha} in {owner}/{repo}"))?;
         Ok(created.id)
     }
 

@@ -25,6 +25,7 @@ GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App*
 | Issues | Read and write |
 | Actions | Read and write |
 | Checks | Read and write |
+| Commit statuses | Read and write |
 | Metadata | Read |
 
 - **Subscribe to events:** `pull_request`, `pull_request_review` is *not* used;
@@ -199,8 +200,9 @@ itself binds `127.0.0.1:8080`.
 - Remove `Mergify Merge Protections` and any Mergify bypass actor.
 - Do not add a GitHub review requirement; enqueueing is the approval.
 
-The App needs **Checks: write** for the gate. Changing an existing App's
-permissions is UI-only; after adding it, approve the permission change on the
+The App needs **Checks: write** for the gate and **Commit statuses: write** to
+mirror the dispatched jobs onto the pull request. Changing an existing App's
+permissions is UI-only; after adding them, approve the permission change on the
 installation.
 
 ## 5. Smoke test

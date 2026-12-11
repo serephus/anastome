@@ -154,9 +154,9 @@ pub struct AttemptRecord {
     pub finished_at: Option<i64>,
 }
 
-/// A check run anastome publishes on the tested head so that a reported check
-/// is visible in the pull request's checks section. GitHub hides job checks
-/// produced by `workflow_dispatch` there.
+/// A commit status anastome publishes on the tested head so that a reported
+/// check is visible in the pull request's checks section. GitHub hides job
+/// checks produced by `workflow_dispatch` there.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Key, Value)]
 pub struct MirrorKey {
     pub repo_id: u64,
@@ -166,6 +166,7 @@ pub struct MirrorKey {
 
 #[derive(Debug, Clone, Value)]
 pub struct MirrorRecord {
+    /// The id of the last status posted for this context.
     pub id: u64,
     pub sha: String,
     pub status: String,

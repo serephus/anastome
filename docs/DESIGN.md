@@ -252,9 +252,10 @@ tip: an old run may predate the current config, workflow, or base state.
 
 GitHub does not show job checks produced by a `workflow_dispatch` in the pull
 request's checks section. To keep them visible and clickable before the merge,
-the bot publishes one mirror check run per reported check on the tested head.
-A mirror copies the name, status, conclusion, and `details_url` of the real
-check, so the PR shows the same list it would show after a push. The gate
+the bot publishes one commit status per reported check on the tested head.
+Statuses use `target_url` for their Details link, so a click goes straight to
+the original job (a third-party check run opens the GitHub check page first).
+The status mirrors the name, state, and target URL of the real check. The gate
 check's own `details_url` points at the dispatched run.
 
 ### 7.3 Wait
