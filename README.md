@@ -35,16 +35,22 @@ Enabling anastome on a repository. The bot must already be running and installed
      name: anastome
      email: anastome@users.noreply.github.com
    ci:
-     workflows: [ check.yml ]
-     required_checks: [ check ]
+     workflows:
+       - file: check.yml
+         # Optional: skip dispatch when no changed file matches. First match
+         # wins; `!` excludes. An empty list always dispatches.
+         paths: [ '!docs/**' ]
+         required_checks: [ check ]
    ```
 
    For a full example, see [config.example.yml](examples/config.example.yml).
 
 3. **Make CI dispatchable.** Add a `workflow_dispatch` trigger in the workflow
-   files you want anastome to enforce, and keep the job names equal to
-   `ci.required_checks`. You may want to remove the original trigger as well if
-   you want to avoid duplicate runs.
+   files you want anastome to enforce, and keep the job names equal to the
+   workflow's `required_checks`. You may want to remove the original trigger as
+   well if you want to avoid duplicate runs. GitHub does not apply `paths`
+   filters to `workflow_dispatch`; use the `paths` key in
+   `.github/anastome.yml` instead.
    See [workflow.example.yml](examples/workflow.example.yml).
 
    ```yaml

@@ -196,6 +196,9 @@ async fn fetch_config(state: &AppState, spec: &RepoSpec) -> Result<RepoConfig> {
     let yaml = decode_content(&content)?;
     let config = RepoConfig::parse(&yaml)
         .with_context(|| format!("parse {CONFIG_PATH} of {}", spec.full_name()))?;
+    for warning in config.warnings() {
+        warn!(repo = %spec.full_name(), "{warning}");
+    }
 
     // Keep `activated_at` across a refresh; only a newly discovered identity
     // starts a fresh record.
@@ -928,7 +931,9 @@ async fn report_user_run(
         }
     };
     let checks = external_checks(state.app_slug(), &checks);
-    let all_done = config.ci.required_checks.iter().all(|name| {
+    // A user-triggered run dispatches every workflow, ignoring path filters.
+    let required = config.ci.all_required_checks();
+    let all_done = required.iter().all(|name| {
         checks
             .iter()
             .any(|check| &check.name == name && check.status == "completed")
@@ -938,13 +943,13 @@ async fn report_user_run(
         return Ok(());
     }
 
-    let summary = format_check_summary(&checks, &config.ci.required_checks);
+    let summary = format_check_summary(&checks, &required);
     let status = if closed && !all_done {
         "was interrupted by the PR closing".to_owned()
     } else if timed_out && !all_done {
         "timed out".to_owned()
     } else {
-        match required_outcome(&checks, &config.ci.required_checks) {
+        match required_outcome(&checks, &required) {
             CheckOutcome::Success => "passed".to_owned(),
             CheckOutcome::Failed(name) => format!("failed (`{name}`)"),
             CheckOutcome::Pending => "did not finish".to_owned(),
@@ -1575,7 +1580,7 @@ async fn step(
     state: &Arc<AppState>,
     spec: &RepoSpec,
     config: &RepoConfig,
-    _mirror: &std::path::Path,
+    mirror: &std::path::Path,
     number: u64,
     pr: PrRecord,
 ) -> Result<()> {
@@ -1601,15 +1606,17 @@ async fn step(
                 .await;
                 return Ok(());
             }
+            let changed = state.git.changed_paths(mirror, &base_oid, &tested).await?;
+            let workflows = config.ci.workflows_for(&changed);
             let mut run_id = None;
-            for workflow in &config.ci.workflows {
+            for workflow in &workflows {
                 match state
                     .github
                     .dispatch(
                         spec.installation_id,
                         &spec.owner,
                         &spec.name,
-                        workflow,
+                        &workflow.file,
                         &pr.head_ref,
                     )
                     .await
@@ -1620,14 +1627,22 @@ async fn step(
                             state,
                             spec,
                             number,
-                            &format!("cannot dispatch `{workflow}`: {}", dispatch_failure(&err)),
+                            &format!(
+                                "cannot dispatch `{}`: {}",
+                                workflow.file,
+                                dispatch_failure(&err)
+                            ),
                         )
                         .await;
                         return Ok(());
                     }
                 }
             }
-            let (run_id, run_url) = resolve_dispatched_run(state, spec, &pr, &tested, run_id).await;
+            let (run_id, run_url) = if workflows.is_empty() {
+                (None, None)
+            } else {
+                resolve_dispatched_run(state, spec, &pr, &tested, run_id).await
+            };
             state
                 .storage
                 .set_run(spec.repo_id, number, run_id, State::Testing, now)?;
@@ -1637,9 +1652,13 @@ async fn step(
                     .get_pr(spec.repo_id, number)?
                     .context("PR disappeared")?;
                 let title = "anastome: CI is running";
+                let names = workflows
+                    .iter()
+                    .map(|workflow| workflow.file.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 let summary = format!(
-                    "Dispatched {} on `{tested}`. Open the run for live logs and jobs.",
-                    config.ci.workflows.join(", ")
+                    "Dispatched {names} on `{tested}`. Open the run for live logs and jobs."
                 );
                 if let Err(err) =
                     refresh_check_run(state, spec, &refreshed, Some(&run_url), title, &summary)
@@ -1661,18 +1680,21 @@ async fn step(
                 .tested_sha
                 .clone()
                 .context("attempt without tested_sha")?;
+            let base_oid = pr.base_oid.clone().context("attempt without base_oid")?;
+            let changed = state.git.changed_paths(mirror, &base_oid, &tested).await?;
+            let required = config.ci.required_checks_for(&changed);
             let checks = state
                 .github
                 .checks(spec.installation_id, &spec.owner, &spec.name, &tested)
                 .await?;
             sync_mirrors(state, spec, number, &pr, &checks).await;
             let checks = external_checks(state.app_slug(), &checks);
-            let summary = format_check_summary(&checks, &config.ci.required_checks);
+            let summary = format_check_summary(&checks, &required);
             if now - pr.updated_at > config.ci.timeout.as_secs() as i64 {
                 fail_with_detail(state, spec, number, "CI timed out", summary.as_deref()).await;
                 return Ok(());
             }
-            let outcome = required_outcome(&checks, &config.ci.required_checks);
+            let outcome = required_outcome(&checks, &required);
             match outcome {
                 CheckOutcome::Pending => Ok(()),
                 CheckOutcome::Failed(name) => {
@@ -1711,6 +1733,8 @@ async fn step(
                 .fetch(&mirror, &token)
                 .await
                 .with_context(|| format!("fetch {}", spec.full_name()))?;
+            let changed = state.git.changed_paths(&mirror, &base_oid, &tested).await?;
+            let required = config.ci.required_checks_for(&changed);
             let tip = state
                 .git
                 .remote_tip(&mirror, &config.base)
@@ -1811,8 +1835,7 @@ async fn step(
                     };
                     let checks = external_checks(state.app_slug(), &checks);
                     let mut body = format!("anastome: merged as {sha} (tested head {tested}).");
-                    if let Some(summary) = format_check_summary(&checks, &config.ci.required_checks)
-                    {
+                    if let Some(summary) = format_check_summary(&checks, &required) {
                         body.push_str("\n\n");
                         body.push_str(&summary);
                     }
@@ -2705,7 +2728,7 @@ async fn run_command(
                         spec.installation_id,
                         &spec.owner,
                         &spec.name,
-                        workflow,
+                        &workflow.file,
                         &reference,
                     )
                     .await
@@ -2715,7 +2738,7 @@ async fn run_command(
                         warn!(
                             repo = %spec.full_name(),
                             pr = number,
-                            workflow = %workflow,
+                            workflow = %workflow.file,
                             error = %error_chain(&err),
                             "cannot dispatch user run"
                         );
@@ -2724,7 +2747,8 @@ async fn run_command(
                             spec,
                             number,
                             &format!(
-                                "anastome: cannot dispatch `{workflow}`: {}",
+                                "anastome: cannot dispatch `{}`: {}",
+                                workflow.file,
                                 dispatch_failure(&err)
                             ),
                         )

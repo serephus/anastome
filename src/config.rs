@@ -1,8 +1,11 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+use crate::pathfilter::PathFilter;
 
 /// Path of the repository configuration on the base branch.
 pub const CONFIG_PATH: &str = ".github/anastome.yml";
@@ -82,14 +85,63 @@ impl Default for CommitterConfig {
 #[serde(deny_unknown_fields)]
 pub struct CiConfig {
     /// Workflows the bot dispatches on the rebased head.
-    pub workflows: Vec<String>,
-    /// Check contexts that must be green on the tested head.
+    pub workflows: Vec<WorkflowConfig>,
+    /// Check contexts that are always required, regardless of path filters.
+    #[serde(default)]
     pub required_checks: Vec<String>,
     #[serde(
         default = "default_ci_timeout",
         deserialize_with = "duration::deserialize"
     )]
     pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowConfig {
+    /// Workflow file name, e.g. `dev.yml`.
+    pub file: String,
+    /// First-match-wins filter over the PR's changed paths. Empty dispatches
+    /// the workflow for every PR.
+    #[serde(default)]
+    pub paths: PathFilter,
+    /// Check contexts this workflow must produce when it is dispatched.
+    #[serde(default)]
+    pub required_checks: Vec<String>,
+}
+
+impl CiConfig {
+    /// Checks that must be green on the tested head: the always-required set
+    /// plus the checks of every workflow whose path filter matches.
+    pub fn required_checks_for(&self, changed: &[String]) -> Vec<String> {
+        self.required_checks_matching(|workflow| workflow.paths.matches_any(changed))
+    }
+
+    /// Every configured check. A user-triggered `run` dispatches all workflows,
+    /// ignoring path filters, so it waits for all of them.
+    pub fn all_required_checks(&self) -> Vec<String> {
+        self.required_checks_matching(|_| true)
+    }
+
+    fn required_checks_matching(&self, include: impl Fn(&WorkflowConfig) -> bool) -> Vec<String> {
+        let mut checks = self.required_checks.clone();
+        for workflow in self.workflows.iter().filter(|workflow| include(workflow)) {
+            for check in &workflow.required_checks {
+                if !checks.contains(check) {
+                    checks.push(check.clone());
+                }
+            }
+        }
+        checks
+    }
+
+    /// Workflows whose path filter matches at least one changed path.
+    pub fn workflows_for<'a>(&'a self, changed: &[String]) -> Vec<&'a WorkflowConfig> {
+        self.workflows
+            .iter()
+            .filter(|workflow| workflow.paths.matches_any(changed))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -210,8 +262,40 @@ impl RepoConfig {
         if self.ci.workflows.is_empty() {
             bail!("ci.workflows must list at least one workflow");
         }
-        if self.ci.required_checks.is_empty() {
-            bail!("ci.required_checks must list at least one check");
+        let mut seen = HashSet::new();
+        let mut any_check = !self.ci.required_checks.is_empty();
+        for check in &self.ci.required_checks {
+            if check.trim().is_empty() {
+                bail!("ci.required_checks contains an empty check name");
+            }
+        }
+        for workflow in &self.ci.workflows {
+            if workflow.file.trim().is_empty() {
+                bail!("ci.workflows contains a workflow with an empty file name");
+            }
+            if workflow.file.contains('/') || workflow.file.contains('\\') {
+                bail!(
+                    "ci.workflows file `{}` must be a file name, not a path",
+                    workflow.file
+                );
+            }
+            if !seen.insert(&workflow.file) {
+                bail!("ci.workflows lists `{}` more than once", workflow.file);
+            }
+            for check in &workflow.required_checks {
+                if check.trim().is_empty() {
+                    bail!(
+                        "ci.workflows `{}` contains an empty check name",
+                        workflow.file
+                    );
+                }
+                any_check = true;
+            }
+        }
+        if !any_check {
+            bail!(
+                "ci.required_checks or a workflow's required_checks must list at least one check"
+            );
         }
         if self.ci.timeout.is_zero() {
             bail!("ci.timeout must be greater than zero");
@@ -255,6 +339,21 @@ impl RepoConfig {
             );
         }
         Ok(())
+    }
+
+    /// Configurations that are valid but almost certainly not what the user
+    /// meant. Logged at load time; they never stop the repository.
+    pub fn warnings(&self) -> Vec<String> {
+        self.ci
+            .workflows
+            .iter()
+            .filter_map(|workflow| {
+                workflow
+                    .paths
+                    .warning()
+                    .map(|warning| format!("ci.workflows `{}`: {warning}", workflow.file))
+            })
+            .collect()
     }
 
     pub fn is_auto_author(&self, login: &str) -> bool {
@@ -370,12 +469,147 @@ mod tests {
     fn example_config_parses() {
         let cfg = RepoConfig::parse(include_str!("../examples/config.example.yml")).unwrap();
         assert_eq!(cfg.base, "main");
-        assert_eq!(cfg.ci.workflows, vec!["dev.yml"]);
+        assert_eq!(cfg.ci.workflows.len(), 1);
+        assert_eq!(cfg.ci.workflows[0].file, "dev.yml");
+        assert!(cfg.ci.workflows[0].paths.is_empty());
         assert_eq!(cfg.ci.timeout, Duration::from_secs(3600));
         assert!(cfg.is_auto_author("Dependabot[bot]"));
         assert!(cfg.is_auto_author("Serephus"));
         assert_eq!(cfg.limits.max_attempts, 3);
         assert_eq!(cfg.committer.name, "anastome");
+    }
+
+    #[test]
+    fn deployed_config_parses() {
+        RepoConfig::parse(include_str!("../.github/anastome.yml")).unwrap();
+    }
+
+    #[test]
+    fn path_filters_select_checks() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: code.yml
+      paths: ['!docs/**']
+      required_checks: [code]
+    - file: docs.yml
+      paths: ['docs/**', '!**']
+      required_checks: [docs]
+  required_checks: [always]
+"#;
+        let cfg = RepoConfig::parse(text).unwrap();
+
+        assert_eq!(
+            cfg.ci.required_checks_for(&["docs/a.md".to_owned()]),
+            vec!["always", "docs"]
+        );
+        assert_eq!(
+            cfg.ci.required_checks_for(&["src/a.rs".to_owned()]),
+            vec!["always", "code"]
+        );
+        assert_eq!(cfg.ci.required_checks_for(&[]), vec!["always"]);
+        assert_eq!(cfg.ci.all_required_checks(), vec!["always", "code", "docs"]);
+    }
+
+    #[test]
+    fn missing_paths_dispatches_everything() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: dev.yml
+      required_checks: [check]
+"#;
+        let cfg = RepoConfig::parse(text).unwrap();
+        assert_eq!(cfg.ci.workflows_for(&[]).len(), 1);
+        assert_eq!(cfg.ci.workflows_for(&["anything".to_owned()]).len(), 1);
+    }
+
+    #[test]
+    fn blank_paths_is_an_empty_filter() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: dev.yml
+      paths:
+      required_checks: [check]
+"#;
+        let cfg = RepoConfig::parse(text).unwrap();
+        assert!(cfg.ci.workflows[0].paths.is_empty());
+    }
+
+    #[test]
+    fn positive_only_paths_warns() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: dev.yml
+      paths: ['src/**']
+      required_checks: [check]
+"#;
+        let cfg = RepoConfig::parse(text).unwrap();
+        assert_eq!(cfg.warnings().len(), 1);
+        assert!(cfg.warnings()[0].contains("dev.yml"));
+    }
+
+    #[test]
+    fn checks_can_live_only_on_workflows() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: dev.yml
+      required_checks: [check]
+"#;
+        assert!(RepoConfig::parse(text).is_ok());
+    }
+
+    #[test]
+    fn a_config_without_checks_is_rejected() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: dev.yml
+"#;
+        assert!(RepoConfig::parse(text).is_err());
+    }
+
+    #[test]
+    fn duplicate_workflows_are_rejected() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: dev.yml
+      required_checks: [check]
+    - file: dev.yml
+"#;
+        assert!(RepoConfig::parse(text).is_err());
+    }
+
+    #[test]
+    fn invalid_path_patterns_are_rejected() {
+        let text = r#"
+version: 1
+base: main
+ci:
+  workflows:
+    - file: dev.yml
+      paths: ['/src/**']
+      required_checks: [check]
+"#;
+        assert!(RepoConfig::parse(text).is_err());
     }
 
     #[test]

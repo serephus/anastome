@@ -225,12 +225,21 @@ which is what I4 requires.
 
 ### 7.2 Dispatch CI
 
-State `dispatching`. Dispatch only the workflows in `ci.workflows`:
+State `dispatching`. Compute the PR's changed paths from the mirror
+(`git diff --name-only base_oid...tested_sha`, with renames counted as a
+deletion plus an addition), then dispatch only the workflows in `ci.workflows`
+whose `paths` filter matches:
 
 ```
 POST /repos/{o}/{r}/actions/workflows/{workflow}/dispatches
 { "ref": "<head_ref>" }
 ```
+
+`paths` is a first-match-wins list: a `!` rule excludes, every other rule
+includes, and a path that matches no rule is included. An empty or omitted list
+therefore always dispatches. A list with no `!` rule can never exclude anything;
+it is accepted, but warned about at config load. A `@anastome run` ignores the
+filters and dispatches every workflow, because it is an explicit request.
 
 Before dispatching, verify the workflow exists on `tested_sha`
 (`GET /contents/.github/workflows/{workflow}?ref={tested_sha}`). A PR that
@@ -260,8 +269,10 @@ check's own `details_url` points at the dispatched run.
 
 ### 7.3 Wait
 
-State `testing`. Wait for every context in `ci.required_checks` to appear on
-`tested_sha` and conclude `success`:
+State `testing`. Wait for every applicable context to appear on `tested_sha`
+and conclude `success`. The applicable set is the always-required
+`ci.required_checks` plus the `required_checks` of each workflow whose `paths`
+filter matched this attempt:
 
 ```
 GET /repos/{o}/{r}/commits/{tested_sha}/check-runs
@@ -440,9 +451,12 @@ addition if needed.
 
 ## 9. CI ownership and migration
 
-Users own CI. `ci.workflows` lists the workflow files the bot dispatches;
-users add `workflow_dispatch:` to them. `ci.required_checks` lists the contexts
-the bot must see green on the tested head.
+Users own CI. `ci.workflows` lists the workflow files the bot dispatches and
+the contexts each one must produce; users add `workflow_dispatch:` to them.
+`ci.required_checks` lists contexts that are always required, regardless of
+path filters. Each workflow may carry a first-match-wins `paths` filter over the
+PR's changed files; a workflow that does not match is not dispatched and its
+`required_checks` do not gate the attempt.
 
 At config load the bot:
 
@@ -456,8 +470,9 @@ At dispatch time, `404`/`422` produces a comment naming the likely fix
 
 > **Important:** a job from a `pull_request` workflow reports on
 > `refs/pull/N/merge`, not on the PR head. The bot queries the head SHA, so such
-> a context cannot satisfy `ci.required_checks`. Required checks must come from
-> a dispatched workflow (or another producer that reports on the head SHA).
+> a context cannot satisfy the workflow's `required_checks`. Required checks
+> must come from a dispatched workflow (or another producer that reports on the
+> head SHA).
 
 Existing conditions after the trigger change:
 
@@ -468,7 +483,7 @@ Existing conditions after the trigger change:
 | `permissions` / `env` / secrets | Work. The run uses the branch's workflow file; only trusted PRs are queued. |
 | `if: github.event_name == 'pull_request'` | Breaks. Use `workflow_dispatch` or drop the guard. |
 | `github.event.pull_request.*` | `null`. Use `github.ref_name` / `github.sha`, or fetch the PR with `gh pr view`. |
-| `paths` / `paths-ignore` | **Not evaluated.** Run unconditionally, or add a gate job plus an `if: always()` verdict job whose name is the required check. |
+| `paths` / `paths-ignore` | **Not evaluated by GitHub.** Move the filter to the workflow's `paths` in `.github/anastome.yml`; anastome dispatches only when it matches. |
 | `environment` protection rules | Still apply; a required reviewer can stall the queue. |
 | Branch filters (`branches:`) | Not applicable; the bot chooses which PRs to dispatch. |
 | `push` trigger on PR branches | Fires on the bot's rebase, before the dispatch. Remove it, or let `concurrency` cancel the duplicate. A `push` check on the head SHA is still valid for `required_checks`. |
@@ -530,12 +545,21 @@ committer:
 
 ci:
   # The user adds `workflow_dispatch:` to each of these.
-  workflows: [dev.yml]
-  # Contexts that must be green on the tested head SHA.
-  required_checks:
-    - ubuntu-latest-x86_64-unknown-linux-gnu-stable
-    - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
-    - Nix Build
+  workflows:
+    - file: dev.yml
+      # Optional first-match-wins filter over changed files. `!` excludes; a
+      # path that matches no rule is included, so an empty list always runs.
+      # A list with no `!` rule can never exclude anything (logged as a
+      # warning).
+      paths:
+        - '!docs/**'
+      # Contexts that must be green when this workflow is dispatched.
+      required_checks:
+        - ubuntu-latest-x86_64-unknown-linux-gnu-stable
+        - ubuntu-latest-x86_64-unknown-linux-gnu-nightly
+        - Nix Build
+  # Contexts that are always required, regardless of path filters.
+  required_checks: []
   timeout: 1h
 
 limits:

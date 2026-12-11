@@ -3,6 +3,7 @@ pub mod config;
 pub mod engine;
 pub mod git;
 pub mod github;
+pub mod pathfilter;
 pub mod policy;
 pub mod server;
 pub mod storage;
