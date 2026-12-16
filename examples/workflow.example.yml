@@ -19,7 +19,9 @@
 #     Put the filter in `.github/anastome.yml` under the workflow's `paths`
 #     instead; anastome decides whether to dispatch.
 #   - `github.event.pull_request.*` is null. Use `github.ref_name` / `github.sha`,
-#     or fetch the PR with `gh pr view`.
+#     or fetch the PR with `gh pr view`. For fork PRs, anastome dispatches a
+#     temporary branch in the base repository (`anastome-pr-<n>-<sha>`), so use
+#     `github.sha` rather than `github.ref_name` when you need the tested commit.
 #   - A check from a `pull_request` workflow reports on refs/pull/N/merge, not
 #     on the head SHA, so it cannot be a `required_checks` entry.
 

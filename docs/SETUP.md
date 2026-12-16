@@ -258,6 +258,7 @@ details.
 | dispatch 404/422 | workflow has no `workflow_dispatch`, or wrong file name; the command reply repeats this hint |
 | checks never satisfied | required check is produced by a `pull_request` workflow (reports on `refs/pull/N/merge`), or a check is in the always-required `ci.required_checks` while its workflow was skipped by `paths` |
 | push denied on a Dependabot PR | a ruleset on `dependabot/*` is blocking the App; narrow the ruleset |
+| push denied on a fork PR | the author did not enable *Allow edits from maintainers*, the fork is organization-owned or a fork of a fork, or the PR changes `.github/workflows/` without the App's `Workflows: write` permission |
 | queue stuck | `journalctl -u anastome`; a stale `ACTIVE` record is cleared on the next reconcile |
 | repo deleted/recreated or App reinstalled | adopted from the next webhook; a repo missing at startup is retried on the tick |
 | merge rejected, base moved | normal race; the PR is requeued and retested |

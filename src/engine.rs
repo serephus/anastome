@@ -19,8 +19,8 @@ use crate::github::{
 };
 use crate::policy::PrSnapshot;
 use crate::storage::{
-    ConfigNoticeRecord, DependencyRecord, MirrorRecord, PrRecord, RepoRecord, State, Storage,
-    WatchRecord,
+    ConfigNoticeRecord, DependencyRecord, HeadRecord, MirrorRecord, PrRecord, RepoRecord, State,
+    Storage, WatchRecord,
 };
 
 pub const TICK: Duration = Duration::from_secs(45);
@@ -1014,6 +1014,23 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
         .open_pulls(spec.installation_id, &spec.owner, &spec.name, base)
         .await?;
 
+    // A fork PR's commits are not on a branch in the base repository. Fetch
+    // them from the base repository's `refs/pull/<n>/head`, which works
+    // without access to the fork.
+    for pull in &pulls {
+        if pull_is_fork(spec, pull)
+            && let Err(err) = ensure_fork_head_fetched(state, spec, &mirror, &token, pull).await
+        {
+            warn!(
+                repo = %spec.full_name(),
+                pr = pull.number,
+                head_repo = ?pull.head.repo.as_ref().map(|repo| &repo.full_name),
+                error = %error_chain(&err),
+                "cannot fetch fork pull request head"
+            );
+        }
+    }
+
     for pull in &pulls {
         let config = match &base_config {
             Some(config) => config.clone(),
@@ -1163,9 +1180,21 @@ async fn reconcile_pull_state(
     report_user_run(state, spec, config, pull.number, false).await?;
     let snapshot = snapshot(pull);
     let existing = state.storage.get_pr(spec.repo_id, pull.number)?;
+    state.storage.put_head(
+        spec.repo_id,
+        pull.number,
+        &HeadRecord {
+            repo_full_name: snapshot.head_repo_full_name.clone(),
+            maintainer_can_modify: snapshot.maintainer_can_modify,
+        },
+    )?;
 
-    // Forks cannot be rebased or dispatched; track them as candidates only.
+    // A fork PR is managed only when its author allowed maintainer edits;
+    // otherwise track it as a candidate only. `workflow_dispatch` is handled
+    // with a temporary branch in this repository when the PR is attempted.
     let same_repo = snapshot.head_repo_full_name.as_deref() == Some(&spec.full_name());
+    let managed_head =
+        same_repo || (snapshot.head_repo_full_name.is_some() && snapshot.maintainer_can_modify);
     // A dependent PR's diff can shrink when the PR it waits for lands, even
     // though its own head did not move. Do not reuse the cached patch-id in
     // that case; the base-relative diff is what CI will test.
@@ -1179,7 +1208,7 @@ async fn reconcile_pull_state(
         .map(|pr| pr.patch_id.clone());
     let patch = if let Some(patch) = cached {
         patch
-    } else if same_repo && pull.state == "open" {
+    } else if managed_head && pull.state == "open" {
         match state.git.patch_id(mirror, base_oid, &pull.head.sha).await {
             Ok(patch) => patch,
             Err(err) => {
@@ -1278,6 +1307,11 @@ async fn reconcile_pull_state(
     let excluded = config.excluded_by(&snapshot.labels);
     if let Some(label) = excluded {
         if record.state()? != State::Excluded {
+            if record.state()?.is_active()
+                && let Some(tested) = record.tested_sha.as_deref()
+            {
+                cleanup_dispatch_branch(state, spec, pull.number, tested).await;
+            }
             state.storage.exclude(spec.repo_id, pull.number, now)?;
             comment_best_effort(
                 state,
@@ -1300,8 +1334,13 @@ async fn reconcile_pull_state(
             .context("PR disappeared")?;
     }
 
-    if !same_repo || pull.draft {
+    if !managed_head || pull.draft {
         let state_now = record.state()?;
+        if state_now.is_active()
+            && let Some(tested) = record.tested_sha.as_deref()
+        {
+            cleanup_dispatch_branch(state, spec, pull.number, tested).await;
+        }
         if state_now.is_active()
             && let Err(err) = complete_check_run(
                 state,
@@ -1449,6 +1488,7 @@ async fn report_user_run(
             "cannot delete dispatch comment"
         );
     }
+    cleanup_dispatch_branch(state, spec, number, &watch.head_sha).await;
     state.storage.clear_watch(spec.repo_id, number)?;
     Ok(())
 }
@@ -1845,7 +1885,7 @@ fn actions_run_url(spec: &RepoSpec, run_id: u64) -> String {
 async fn resolve_dispatched_run(
     state: &Arc<AppState>,
     spec: &RepoSpec,
-    pr: &PrRecord,
+    branch: &str,
     tested: &str,
     run_id: Option<u64>,
 ) -> (Option<u64>, Option<String>) {
@@ -1858,7 +1898,7 @@ async fn resolve_dispatched_run(
             spec.installation_id,
             &spec.owner,
             &spec.name,
-            &pr.head_ref,
+            branch,
             tested,
         )
         .await
@@ -2099,6 +2139,20 @@ async fn advance(
         .with_context(|| format!("resolve base {} for PR #{number}", config.base))?;
 
     let head = pr.head_sha.clone();
+    let head_repo = state
+        .storage
+        .get_head(spec.repo_id, number)?
+        .and_then(|head| head.repo_full_name);
+    let is_fork = head_repo
+        .as_deref()
+        .is_some_and(|repo| !repo.eq_ignore_ascii_case(&spec.full_name()));
+    if is_fork && !state.git.has_commit(mirror, &head).await? {
+        state
+            .git
+            .fetch_pull_head(mirror, &token, number)
+            .await
+            .with_context(|| format!("fetch head for PR #{number}"))?;
+    }
     let outcome = match state
         .git
         .rebase_onto(mirror, &head, &base_oid, &config.committer)
@@ -2119,10 +2173,17 @@ async fn advance(
     let tested = match outcome {
         RebaseOutcome::UpToDate => head.clone(),
         RebaseOutcome::Rewritten(sha) => {
-            if let Err(err) = state
-                .git
-                .push_lease(mirror, &token, &pr.head_ref, &head, &sha)
-                .await
+            if let Err(err) = push_head_branch(
+                state,
+                spec,
+                head_repo.as_deref(),
+                &token,
+                mirror,
+                &pr.head_ref,
+                &head,
+                &sha,
+            )
+            .await
             {
                 fail(
                     state,
@@ -2189,6 +2250,34 @@ async fn step(
             }
             let changed = state.git.changed_paths(mirror, &base_oid, &tested).await?;
             let workflows = config.ci.workflows_for(&changed);
+            let is_fork = is_fork_head(state, spec, number);
+            let dispatch_ref = if is_fork {
+                // workflow_dispatch only accepts a ref in the base repository.
+                // Point a temporary branch at the exact tested commit and
+                // dispatch that; the PR branch itself lives in the fork.
+                let token = state.github.token(spec.installation_id).await?;
+                let branch = fork_dispatch_branch(number, &tested);
+                if let Err(err) = state
+                    .git
+                    .push_branch_force(mirror, &token, &branch, &tested)
+                    .await
+                {
+                    fail(
+                        state,
+                        spec,
+                        number,
+                        &format!(
+                            "cannot create dispatch branch `{branch}`: {}",
+                            error_chain(&err)
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                branch
+            } else {
+                pr.head_ref.clone()
+            };
             let mut run_id = None;
             for workflow in &workflows {
                 match state
@@ -2198,7 +2287,7 @@ async fn step(
                         &spec.owner,
                         &spec.name,
                         &workflow.file,
-                        &pr.head_ref,
+                        &dispatch_ref,
                     )
                     .await
                 {
@@ -2222,7 +2311,7 @@ async fn step(
             let (run_id, run_url) = if workflows.is_empty() {
                 (None, None)
             } else {
-                resolve_dispatched_run(state, spec, &pr, &tested, run_id).await
+                resolve_dispatched_run(state, spec, &dispatch_ref, &tested, run_id).await
             };
             state
                 .storage
@@ -2356,6 +2445,7 @@ async fn step(
                 .await?
             {
                 MergeOutcome::Merged { sha } => {
+                    cleanup_dispatch_branch(state, spec, number, &tested).await;
                     state.storage.finish_attempt(
                         spec.repo_id,
                         number,
@@ -2464,6 +2554,9 @@ async fn requeue(
         .storage
         .get_pr(spec.repo_id, number)?
         .context("PR disappeared")?;
+    if let Some(tested) = pr.tested_sha.as_deref() {
+        cleanup_dispatch_branch(state, spec, number, tested).await;
+    }
     if let Err(err) =
         complete_check_run(state, spec, &pr, "cancelled", "anastome: retesting", reason).await
     {
@@ -2762,6 +2855,11 @@ pub async fn handle_closed(state: Arc<AppState>, payload: &Value) {
     let Some(spec) = spec else {
         return;
     };
+    if let Ok(Some(pr)) = state.storage.get_pr(spec.repo_id, number)
+        && let Some(tested) = pr.tested_sha.as_deref()
+    {
+        cleanup_dispatch_branch(&state, &spec, number, tested).await;
+    }
     let head_sha = payload
         .pointer("/pull_request/head/sha")
         .and_then(Value::as_str);
@@ -2833,6 +2931,11 @@ async fn fail_with_detail(
     reason: &str,
     detail: Option<&str>,
 ) {
+    if let Ok(Some(pr)) = state.storage.get_pr(spec.repo_id, number)
+        && let Some(tested) = pr.tested_sha.as_deref()
+    {
+        cleanup_dispatch_branch(state, spec, number, tested).await;
+    }
     // Reasons can contain GitHub's API message or git stderr. Mask anything
     // credential-shaped before it is stored, published as a check, or posted.
     let reason = redact_secrets(reason);
@@ -2918,9 +3021,111 @@ fn snapshot(pull: &PullRequest) -> PrSnapshot {
         head_ref: pull.head.r#ref.clone().unwrap_or_default(),
         head_sha: pull.head.sha.clone(),
         head_repo_full_name: pull.head.repo.as_ref().map(|repo| repo.full_name.clone()),
+        maintainer_can_modify: pull.maintainer_can_modify,
         state: pull.state.clone(),
         draft: pull.draft,
         labels: pull.labels(),
+    }
+}
+
+fn pull_is_fork(spec: &RepoSpec, pull: &PullRequest) -> bool {
+    pull.head
+        .repo
+        .as_ref()
+        .is_none_or(|repo| !repo.full_name.eq_ignore_ascii_case(&spec.full_name()))
+}
+
+fn is_fork_head(state: &AppState, spec: &RepoSpec, number: u64) -> bool {
+    state
+        .storage
+        .get_head(spec.repo_id, number)
+        .ok()
+        .flatten()
+        .and_then(|head| head.repo_full_name)
+        .is_some_and(|repo| !repo.eq_ignore_ascii_case(&spec.full_name()))
+}
+
+async fn ensure_fork_head_fetched(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    mirror: &std::path::Path,
+    token: &str,
+    pull: &PullRequest,
+) -> Result<()> {
+    if !pull_is_fork(spec, pull) {
+        return Ok(());
+    }
+    if state.git.has_commit(mirror, &pull.head.sha).await? {
+        return Ok(());
+    }
+    state.git.fetch_pull_head(mirror, token, pull.number).await
+}
+
+fn fork_dispatch_branch(number: u64, sha: &str) -> String {
+    format!("anastome-pr-{number}-{}", sha.get(..12).unwrap_or(sha))
+}
+
+/// Push a rewritten head to the branch's actual repository: `origin` for a
+/// same-repository branch, or the fork URL for a fork branch. A fork push uses
+/// the installation token for the fork if the App is installed there; otherwise
+/// it falls back to the base installation token.
+async fn push_head_branch(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    head_repo: Option<&str>,
+    token: &str,
+    mirror: &std::path::Path,
+    branch: &str,
+    expected: &str,
+    new_sha: &str,
+) -> Result<()> {
+    if new_sha == expected {
+        return Ok(());
+    }
+    let base = spec.full_name();
+    let Some(head_repo) = head_repo.filter(|repo| !repo.eq_ignore_ascii_case(&base)) else {
+        return state
+            .git
+            .push_lease(mirror, token, branch, expected, new_sha)
+            .await;
+    };
+    let (owner, name) = head_repo
+        .split_once('/')
+        .with_context(|| format!("invalid head repository `{head_repo}`"))?;
+    let head_token = match state.github.installation_id(owner, name).await {
+        Ok(id) => Some(state.github.token(id).await?),
+        Err(_) => None,
+    };
+    let token = head_token.as_deref().unwrap_or(token);
+    let remote = format!("https://github.com/{head_repo}.git");
+    state
+        .git
+        .push_lease_to(mirror, token, &remote, branch, expected, new_sha)
+        .await
+}
+
+async fn cleanup_dispatch_branch(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    number: u64,
+    tested: &str,
+) {
+    if !is_fork_head(state, spec, number) {
+        return;
+    }
+    let branch = fork_dispatch_branch(number, tested);
+    if let Err(err) = state
+        .github
+        .delete_branch(spec.installation_id, &spec.owner, &spec.name, &branch)
+        .await
+    {
+        warn!(
+            repo = %spec.full_name(),
+            pr = number,
+            branch = %branch,
+            error = %error_chain(&err),
+            "cannot delete temporary dispatch branch"
+        );
     }
 }
 
@@ -3053,6 +3258,7 @@ async fn run_command(
         .repo
         .as_ref()
         .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&full_name));
+    let fork_managed = !same_repo && pull.head.repo.is_some() && pull.maintainer_can_modify;
     let manages_base = pull.base.r#ref.as_deref() == Some(config.base.as_str());
 
     // `status` is informational, so it works on any PR, including closed,
@@ -3070,7 +3276,13 @@ async fn run_command(
             .await;
             return Ok(());
         }
-        if !same_repo {
+        if !same_repo && !fork_managed {
+            let reason = if pull.head.repo.is_none() {
+                "anastome: the fork repository for this PR was deleted."
+            } else {
+                "anastome: fork PRs need the author to enable `Allow edits from maintainers` \
+                 before anastome can rebase the branch."
+            };
             state
                 .github
                 .comment(
@@ -3078,7 +3290,7 @@ async fn run_command(
                     &spec.owner,
                     &spec.name,
                     number,
-                    "anastome: fork PRs are not supported.",
+                    reason,
                 )
                 .await?;
             return Ok(());
@@ -3177,6 +3389,7 @@ async fn run_command(
                 .fetch(&mirror, &token)
                 .await
                 .with_context(|| format!("fetch {}", spec.full_name()))?;
+            ensure_fork_head_fetched(&state, spec, &mirror, &token, &pull).await?;
             let base_oid = state
                 .git
                 .remote_tip(&mirror, &config.base)
@@ -3187,6 +3400,14 @@ async fn run_command(
                 .patch_id(&mirror, &base_oid, &pull.head.sha)
                 .await
                 .with_context(|| format!("compute patch-id for PR #{number}"))?;
+            state.storage.put_head(
+                spec.repo_id,
+                number,
+                &HeadRecord {
+                    repo_full_name: pull.head.repo.as_ref().map(|repo| repo.full_name.clone()),
+                    maintainer_can_modify: pull.maintainer_can_modify,
+                },
+            )?;
             state.storage.set_head(
                 spec.repo_id,
                 number,
@@ -3252,6 +3473,9 @@ async fn run_command(
                 .fetch(&mirror, &token)
                 .await
                 .with_context(|| format!("fetch {}", spec.full_name()))?;
+            ensure_fork_head_fetched(&state, spec, &mirror, &token, &pull).await?;
+            let is_fork = pull_is_fork(spec, &pull);
+            let head_repo = pull.head.repo.as_ref().map(|repo| repo.full_name.as_str());
             let mut head = pull.head.sha.clone();
             if rebase {
                 let base_oid = state
@@ -3268,11 +3492,11 @@ async fn run_command(
                     RebaseOutcome::UpToDate => {}
                     RebaseOutcome::Rewritten(sha) => {
                         let branch = pull.head.r#ref.clone().unwrap_or_default();
-                        state
-                            .git
-                            .push_lease(&mirror, &token, &branch, &head, &sha)
-                            .await
-                            .with_context(|| format!("push rebased PR #{number} to `{branch}`"))?;
+                        push_head_branch(
+                            &state, spec, head_repo, &token, &mirror, &branch, &head, &sha,
+                        )
+                        .await
+                        .with_context(|| format!("push rebased PR #{number} to `{branch}`"))?;
                         head = sha;
                     }
                     RebaseOutcome::Conflict => {
@@ -3304,7 +3528,17 @@ async fn run_command(
                 }
             }
             let mut run_id = None;
-            let reference = pull.head.r#ref.clone().unwrap_or_default();
+            let reference = if is_fork {
+                let branch = fork_dispatch_branch(number, &head);
+                state
+                    .git
+                    .push_branch_force(&mirror, &token, &branch, &head)
+                    .await
+                    .with_context(|| format!("create dispatch branch `{branch}`"))?;
+                branch
+            } else {
+                pull.head.r#ref.clone().unwrap_or_default()
+            };
             for workflow in &config.ci.workflows {
                 match state
                     .github
@@ -3326,6 +3560,9 @@ async fn run_command(
                             error = %error_chain(&err),
                             "cannot dispatch user run"
                         );
+                        if is_fork {
+                            cleanup_dispatch_branch(&state, spec, number, &head).await;
+                        }
                         comment_best_effort(
                             &state,
                             spec,
@@ -3463,7 +3700,10 @@ async fn run_command(
                 .repo
                 .as_ref()
                 .is_some_and(|repo| repo.full_name.eq_ignore_ascii_case(&full_name));
-            if !dep_same_repo {
+            let dep_fork_managed = !dep_same_repo
+                && dependency.head.repo.is_some()
+                && dependency.maintainer_can_modify;
+            if !dep_same_repo && !dep_fork_managed {
                 state
                     .github
                     .comment(
@@ -3471,7 +3711,9 @@ async fn run_command(
                         &spec.owner,
                         &spec.name,
                         number,
-                        &format!("anastome: #{on} is a fork PR; it cannot be a dependency."),
+                        &format!(
+                            "anastome: #{on} is a fork PR without maintainer edits; it cannot be a dependency."
+                        ),
                     )
                     .await?;
                 return Ok(());
@@ -3775,9 +4017,10 @@ fn format_status(
                     .repo
                     .as_ref()
                     .is_none_or(|repo| !repo.full_name.eq_ignore_ascii_case(&spec.full_name()))
+                    && !pull.maintainer_can_modify
                 {
                     details.push(
-                        "- Fork PRs are not managed; the head must be a branch in this repository."
+                        "- Fork PR: the author must enable `Allow edits from maintainers`."
                             .to_owned(),
                     );
                 } else if let Some(label) = config.excluded_by(&pull.labels()) {
@@ -4107,6 +4350,7 @@ mod tests {
             mergeable: None,
             merged: false,
             merge_commit_sha: None,
+            maintainer_can_modify: false,
         }
     }
 

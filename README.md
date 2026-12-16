@@ -139,7 +139,13 @@ For the operator. Full walkthrough: [docs/SETUP.md](docs/SETUP.md).
 
 ## Limitation
 
-- Same-repository branches only; fork PRs are refused.
+- Fork PRs are accepted only when the author enabled **Allow edits from
+  maintainers** (or *Allow edits and access to secrets by maintainers*). For
+  direct user-owned forks, the App's installation token for the upstream
+  repository can push to the PR branch without installing the App on the fork.
+  Organization-owned forks cannot grant maintainer edits, and GitHub does not
+  grant App tokens access to multi-hop forks (forks of forks). If the App
+  cannot write the fork, the PR is reported as failed.
 - One landing attempt at a time; no batching (v0.1).
 - Each repository's CI workflows must be made dispatchable by hand; anastome
   never edits them.
