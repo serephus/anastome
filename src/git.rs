@@ -244,7 +244,7 @@ impl Git {
         sha: &str,
     ) -> Result<()> {
         self.remote(mirror, token)
-            .args(["push", &format!("+{sha}:refs/heads/{branch}"), "origin"])
+            .args(["push", "origin", &format!("+{sha}:refs/heads/{branch}")])
             .status()
             .await
             .with_context(|| format!("create dispatch branch {branch} at {sha}"))
@@ -590,6 +590,75 @@ mod tests {
         let after = bot.patch_id(repo.path(), &b, &c2).await.unwrap();
         assert_eq!(before, after);
         assert!(bot.is_linear(repo.path(), &b, &c2).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pushes_dispatch_branch_and_force_lease_to_explicit_remote() {
+        let source = tempfile::tempdir().unwrap();
+        init(source.path());
+        let base = commit(source.path(), "base", "base", "base");
+        let head = commit(source.path(), "change", "change", "change");
+
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "--bare", "-q"]);
+        git(
+            source.path(),
+            &[
+                "push",
+                "-q",
+                remote.path().to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        git(
+            source.path(),
+            &[
+                "push",
+                "-q",
+                remote.path().to_str().unwrap(),
+                &format!("{base}:refs/heads/feature"),
+            ],
+        );
+
+        let git_root = tempfile::tempdir().unwrap();
+        let bot = Git::new(git_root.path()).unwrap();
+        let mirror = git_root.path().join("mirror.git");
+        git(
+            git_root.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                remote.path().to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        bot.push_branch_force(&mirror, "", "anastome-pr-1-test", &head)
+            .await
+            .unwrap();
+        assert_eq!(
+            git(
+                remote.path(),
+                &["rev-parse", "refs/heads/anastome-pr-1-test"]
+            ),
+            head
+        );
+
+        bot.push_lease_to(
+            &mirror,
+            "",
+            remote.path().to_str().unwrap(),
+            "feature",
+            &base,
+            &head,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git(remote.path(), &["rev-parse", "refs/heads/feature"]),
+            head
+        );
     }
 
     #[tokio::test]
