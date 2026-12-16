@@ -38,7 +38,11 @@ what makes "enqueue once, rebase many times" coherent without GitHub approvals.
 - GitHub's native review/approval feature. Enqueueing is the approval; it is a
   command from someone with write access, not a review.
 - Batching / rollups / speculative parallel checks. Serial by construction.
-- Fork PRs (the author allow-list and rebase-in-place both exclude them).
+- Fork PRs whose author did not enable maintainer edits, organization-owned
+  forks (which cannot grant maintainer edits), and forks of forks (which GitHub
+  does not expose to the App token). Supported direct user-owned fork PRs are
+  rebased in place and use a temporary branch in the base repository for
+  `workflow_dispatch`.
 - Automatic stacked-PR base retargeting. A stacked child must target `base` and
   declare `@anastome depend #parent`; anastome never retargets a PR itself.
 - Multiple base branches per repo (storage supports it; config does not).
@@ -378,9 +382,16 @@ It returns the calculated highest role across repo/team/org/enterprise grants:
   queue's run through `concurrency`.
 - `run` is rate-limited per PR by `commands.run_cooldown` (10 min); the reply
   carries the remaining time when throttled.
-- Both commands require the PR head to be a branch **in the same repository**.
-  A fork PR is refused with a comment: `workflow_dispatch` takes a ref in the
-  base repo, which a fork branch is not.
+- A fork PR is accepted when the author enabled **Allow edits from
+  maintainers** (`maintainer_can_modify`). The base installation's token is
+  authorized to push to the PR branch of a direct user-owned fork by that
+  grant; the App does not need to be installed on the fork. The bot fetches the
+  fork head from `refs/pull/<n>/head`, force-pushes rebased commits to the fork
+  branch, and creates a temporary `anastome-pr-<n>-<sha>` branch in the base
+  repository for `workflow_dispatch`. Without maintainer edits, on an
+  organization-owned fork, or on a fork of a fork, the push is not available
+  and the PR is refused or reported as failed. If the push changes workflow
+  files, the App also needs the `workflows: write` permission.
 - `depend` requires the PR to target `base`; a stacked child that targets its
   parent branch must be retargeted manually first. `depend` does not enqueue
   either PR.
@@ -411,7 +422,7 @@ base, dispatched run link, attempts, last error, and any tracked user run.
 
 - It works on closed, merged, draft, fork, and wrong-base PRs too; the report
   explains why such a PR is not managed. The other commands stay restricted to
-  open, same-repository PRs on the configured base.
+  open PRs on the configured base, and fork PRs need maintainer edits enabled.
 - The PR number is always in the same repository, so the queue position is
   relative to other PRs targeting `base`.
 - The reply is a normal comment, not a transient status comment, so later
@@ -425,7 +436,8 @@ PR #123 is merged. It is an ordering constraint, not an approval: neither PR is
 enqueued by the command.
 
 - One direct dependency per PR; chains (`C -> B -> A`) are supported.
-- The dependency must be an open, same-repository PR targeting the same `base`.
+- The dependency must be an open PR targeting the same `base`; a fork PR also
+  needs maintainer edits enabled.
 - Reject self-dependencies and any edge that would close a cycle.
 - If the dependency closes without merging, the waiting PR moves to `failed`
   with that reason. `depend #other` or `enqueue` can recover it.
@@ -695,7 +707,9 @@ drained the installation quota.
 ## 16. Security
 
 - Never checks out or executes PR code; git metadata operations only.
-- Pushes only to same-repo branches whose PR is enqueued.
+- Pushes only to PR branches whose PR is enqueued: same-repo branches, or fork
+  branches whose author enabled maintainer edits. Temporary dispatch branches
+  are created only in the base repository and deleted when the attempt ends.
 - Installation token (1 h) only; refreshed per git operation; never in git
   config or logs.
 - `LoadCredential` for the App key and webhook secret; no secrets in argv.
@@ -708,8 +722,8 @@ drained the installation quota.
 - The default-branch config governs the repo. The PR-head fallback only applies
   when that config is already missing or invalid, so a migration PR can run; it
   is not a way for a normal PR to rewrite its own gate.
-- `enqueue` by someone else does not let a fork PR in: I1 still requires a
-  same-repo branch.
+- `enqueue` by someone else does not let a fork PR in unless the fork author
+  enabled maintainer edits; the fork branch is rewritten only with that consent.
 
 ## 17. Repo layout
 

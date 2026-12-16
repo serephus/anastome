@@ -10,6 +10,8 @@ pub struct PrSnapshot {
     pub head_sha: String,
     /// `full_name` of the head repository; `None` for a deleted fork.
     pub head_repo_full_name: Option<String>,
+    /// Whether the fork author allowed maintainers to update the PR branch.
+    pub maintainer_can_modify: bool,
     /// GitHub's `state`: `open` or `closed`.
     pub state: String,
     pub draft: bool,
@@ -24,7 +26,7 @@ pub enum Blocked {
     Draft,
     #[error("PR targets `{found}`, not `{expected}`")]
     WrongBase { found: String, expected: String },
-    #[error("PR head is not a branch in this repository")]
+    #[error("PR head is a fork without maintainer edits enabled")]
     Fork,
     #[error("PR carries exclude label `{0}`")]
     Excluded(String),
@@ -44,7 +46,7 @@ pub fn eligible(cfg: &RepoConfig, pr: &PrSnapshot, repo_full_name: &str) -> Resu
     if pr.draft {
         return Err(Blocked::Draft);
     }
-    if pr.head_repo_full_name.as_deref() != Some(repo_full_name) {
+    if pr.head_repo_full_name.as_deref() != Some(repo_full_name) && !pr.maintainer_can_modify {
         return Err(Blocked::Fork);
     }
     if let Some(label) = cfg.excluded_by(&pr.labels) {
@@ -74,6 +76,7 @@ mod tests {
             head_ref: "feature".into(),
             head_sha: "a".repeat(40),
             head_repo_full_name: Some("serephus/nyx".into()),
+            maintainer_can_modify: false,
             state: "open".into(),
             draft: false,
             labels: Vec::new(),
@@ -93,10 +96,18 @@ mod tests {
     }
 
     #[test]
-    fn forks_are_blocked() {
+    fn forks_are_blocked_without_maintainer_edits() {
         let mut pr = pr();
         pr.head_repo_full_name = Some("someone/nyx".into());
         assert_eq!(eligible(&cfg(), &pr, "serephus/nyx"), Err(Blocked::Fork));
+    }
+
+    #[test]
+    fn forks_with_maintainer_edits_are_allowed() {
+        let mut pr = pr();
+        pr.head_repo_full_name = Some("someone/nyx".into());
+        pr.maintainer_can_modify = true;
+        assert_eq!(eligible(&cfg(), &pr, "serephus/nyx"), Ok(()));
     }
 
     #[test]

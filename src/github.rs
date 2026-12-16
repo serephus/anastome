@@ -65,6 +65,9 @@ pub struct PullRequest {
     #[serde(default)]
     pub merged: bool,
     pub merge_commit_sha: Option<String>,
+    /// Whether the fork author allowed maintainers to push to the PR branch.
+    #[serde(default)]
+    pub maintainer_can_modify: bool,
 }
 
 impl PullRequest {
@@ -694,6 +697,25 @@ impl Github {
             return Ok(());
         }
         bail!("delete comment {comment_id} in {owner}/{repo} failed ({status})");
+    }
+
+    /// Delete a branch (`refs/heads/<branch>`). Missing branches are already in
+    /// the desired state.
+    pub async fn delete_branch(
+        &self,
+        installation_id: u64,
+        owner: &str,
+        repo: &str,
+        branch: &str,
+    ) -> Result<()> {
+        let client = self.client(installation_id).await?;
+        let url = format!("https://api.github.com/repos/{owner}/{repo}/git/refs/heads/{branch}");
+        let response = client._delete(url, None::<&()>).await?;
+        let status = response.status();
+        if status.as_u16() == 404 || status.is_success() {
+            return Ok(());
+        }
+        bail!("delete branch {branch} in {owner}/{repo} failed ({status})");
     }
 
     /// Create a repository label. An existing label (HTTP 422) is fine: the

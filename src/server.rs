@@ -134,13 +134,16 @@ async fn webhook(
         }
 
         if kind == "issue_comment" {
-            if let Err(err) = engine::handle_comment(state, payload).await {
+            if let Err(err) = engine::handle_comment(state.clone(), payload).await {
                 warn!(
                     delivery = %delivery,
                     error = %error_chain(&err),
                     "command handling failed"
                 );
             }
+            // Commands can change queue state (enqueue), so wake the worker
+            // instead of waiting for the next periodic tick.
+            state.reconcile.request();
             return;
         }
 

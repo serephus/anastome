@@ -82,6 +82,27 @@ impl Git {
             .context("fetch origin")
     }
 
+    /// Fetch the head of one pull request from the base repository's
+    /// `refs/pull/<number>/head`. This also works for fork PRs, whose head
+    /// commit is exposed there even when the App has no access to the fork.
+    pub async fn fetch_pull_head(&self, mirror: &Path, token: &str, number: u64) -> Result<()> {
+        let refspec = format!("+refs/pull/{number}/head:refs/remotes/origin/pull/{number}/head");
+        self.remote(mirror, token)
+            .args(["fetch", "--no-tags", "origin", &refspec])
+            .status()
+            .await
+            .with_context(|| format!("fetch pull request #{number} head"))
+    }
+
+    pub async fn has_commit(&self, mirror: &Path, sha: &str) -> Result<bool> {
+        let output = self
+            .local(mirror)
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .out()
+            .await?;
+        Ok(output.status.success())
+    }
+
     pub async fn remote_tip(&self, mirror: &Path, base: &str) -> Result<String> {
         self.local(mirror)
             .args(["rev-parse", &format!("refs/remotes/origin/{base}")])
@@ -184,6 +205,21 @@ impl Git {
         expected: &str,
         new_sha: &str,
     ) -> Result<()> {
+        self.push_lease_to(mirror, token, "origin", branch, expected, new_sha)
+            .await
+    }
+
+    /// Force-push with lease to an explicit remote (`origin` or a URL). Used
+    /// for fork branches, whose remote is not the base repository mirror.
+    pub async fn push_lease_to(
+        &self,
+        mirror: &Path,
+        token: &str,
+        remote: &str,
+        branch: &str,
+        expected: &str,
+        new_sha: &str,
+    ) -> Result<()> {
         if new_sha == expected {
             return Ok(());
         }
@@ -191,12 +227,27 @@ impl Git {
             .args([
                 "push",
                 &format!("--force-with-lease=refs/heads/{branch}:{expected}"),
-                "origin",
+                remote,
                 &format!("{new_sha}:refs/heads/{branch}"),
             ])
             .status()
             .await
-            .with_context(|| format!("push {new_sha} to {branch}"))
+            .with_context(|| format!("push {new_sha} to {remote} {branch}"))
+    }
+
+    /// Create or move an internal branch in the base repository to `sha`.
+    pub async fn push_branch_force(
+        &self,
+        mirror: &Path,
+        token: &str,
+        branch: &str,
+        sha: &str,
+    ) -> Result<()> {
+        self.remote(mirror, token)
+            .args(["push", "origin", &format!("+{sha}:refs/heads/{branch}")])
+            .status()
+            .await
+            .with_context(|| format!("create dispatch branch {branch} at {sha}"))
     }
 
     /// Stable identity of the diff introduced by the PR.
@@ -539,6 +590,75 @@ mod tests {
         let after = bot.patch_id(repo.path(), &b, &c2).await.unwrap();
         assert_eq!(before, after);
         assert!(bot.is_linear(repo.path(), &b, &c2).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn pushes_dispatch_branch_and_force_lease_to_explicit_remote() {
+        let source = tempfile::tempdir().unwrap();
+        init(source.path());
+        let base = commit(source.path(), "base", "base", "base");
+        let head = commit(source.path(), "change", "change", "change");
+
+        let remote = tempfile::tempdir().unwrap();
+        git(remote.path(), &["init", "--bare", "-q"]);
+        git(
+            source.path(),
+            &[
+                "push",
+                "-q",
+                remote.path().to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        git(
+            source.path(),
+            &[
+                "push",
+                "-q",
+                remote.path().to_str().unwrap(),
+                &format!("{base}:refs/heads/feature"),
+            ],
+        );
+
+        let git_root = tempfile::tempdir().unwrap();
+        let bot = Git::new(git_root.path()).unwrap();
+        let mirror = git_root.path().join("mirror.git");
+        git(
+            git_root.path(),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                remote.path().to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        bot.push_branch_force(&mirror, "", "anastome-pr-1-test", &head)
+            .await
+            .unwrap();
+        assert_eq!(
+            git(
+                remote.path(),
+                &["rev-parse", "refs/heads/anastome-pr-1-test"]
+            ),
+            head
+        );
+
+        bot.push_lease_to(
+            &mirror,
+            "",
+            remote.path().to_str().unwrap(),
+            "feature",
+            &base,
+            &head,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git(remote.path(), &["rev-parse", "refs/heads/feature"]),
+            head
+        );
     }
 
     #[tokio::test]

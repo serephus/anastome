@@ -24,6 +24,7 @@ const WATCHES:  TableDefinition<PrKey, WatchRecord>      = TableDefinition::new(
 const COMMENTS: TableDefinition<PrKey, CommentIds>       = TableDefinition::new("comments");
 const DEPENDENCIES: TableDefinition<PrKey, DependencyRecord> =
     TableDefinition::new("dependencies");
+const HEADS:    TableDefinition<PrKey, HeadRecord>         = TableDefinition::new("heads");
 ```
 
 | Table | Key → Value | Notes |
@@ -37,15 +38,17 @@ const DEPENDENCIES: TableDefinition<PrKey, DependencyRecord> =
 | `WATCHES` | `(repo_id, number)` → `WatchRecord` | user-triggered run to report |
 | `COMMENTS` | `(repo_id, number)` → `CommentIds` | transient status comments to remove |
 | `DEPENDENCIES` | `(repo_id, number)` → `DependencyRecord` | PR this PR waits for |
+| `HEADS` | `(repo_id, number)` → `HeadRecord` | fork repository and maintainer-edit permission |
 
 No `QUEUE` index and no approvals table. The next queued PR is the minimum
 `enqueued_at` among `PRS` records with `state == queued` for that
 `(repo_id, base)`. Enqueue provenance lives on the PR record itself. Tens of
 records per repo; a scan per tick is cheaper than an index that can drift.
 
-`DEPENDENCIES` is additive: it is opened on startup like the other tables, so an
-existing database does not need a format-version bump. The edge is kept out of
-`PrRecord` to preserve the on-disk record layout.
+`DEPENDENCIES` and `HEADS` are additive: they are opened on startup like the
+other tables, so an existing database does not need a format-version bump. The
+dependency edge and fork-head metadata are kept out of `PrRecord` to preserve
+the on-disk record layout.
 
 ## Records
 
@@ -123,6 +126,12 @@ struct DependencyRecord {
     requested_by: String,
     requested_by_id: u64,
     created_at: i64,
+}
+
+#[derive(Value, Debug, Clone)]
+struct HeadRecord {
+    repo_full_name: Option<String>,     // None for a deleted fork
+    maintainer_can_modify: bool,
 }
 ```
 

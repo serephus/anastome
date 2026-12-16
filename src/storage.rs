@@ -20,6 +20,7 @@ const MIRRORS: TableDefinition<MirrorKey, MirrorRecord> = TableDefinition::new("
 const DEPENDENCIES: TableDefinition<PrKey, DependencyRecord> = TableDefinition::new("dependencies");
 const CONFIG_NOTICES: TableDefinition<PrKey, ConfigNoticeRecord> =
     TableDefinition::new("config_notices");
+const HEADS: TableDefinition<PrKey, HeadRecord> = TableDefinition::new("heads");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -219,6 +220,16 @@ pub struct ConfigNoticeRecord {
     pub updated_at: i64,
 }
 
+/// Where a PR's head branch lives. Kept in its own table so adding fork
+/// support does not change the on-disk `PrRecord` layout.
+#[derive(Debug, Clone, Value)]
+pub struct HeadRecord {
+    /// Repository that owns the PR branch; `None` for a deleted fork.
+    pub repo_full_name: Option<String>,
+    /// Whether the fork author allowed maintainers to update the branch.
+    pub maintainer_can_modify: bool,
+}
+
 pub struct Storage {
     db: Arc<Database>,
 }
@@ -279,6 +290,7 @@ impl Storage {
             txn.open_table(MIRRORS)?;
             txn.open_table(DEPENDENCIES)?;
             txn.open_table(CONFIG_NOTICES)?;
+            txn.open_table(HEADS)?;
         }
         txn.commit()?;
         Ok(())
@@ -340,6 +352,23 @@ impl Storage {
             }
         }
         Ok(out)
+    }
+
+    pub fn put_head(&self, repo_id: u64, number: u64, record: &HeadRecord) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut heads = txn.open_table(HEADS)?;
+            heads.insert(PrKey { repo_id, number }, record.clone())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn get_head(&self, repo_id: u64, number: u64) -> Result<Option<HeadRecord>> {
+        let txn = self.db.begin_read()?;
+        let heads = txn.open_table(HEADS)?;
+        let key = PrKey { repo_id, number };
+        Ok(heads.get(&key)?.map(|value| value.value()))
     }
 
     pub fn list_watches(&self, repo_id: u64) -> Result<Vec<(u64, WatchRecord)>> {
