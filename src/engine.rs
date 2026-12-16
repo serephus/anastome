@@ -1009,10 +1009,31 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
         .await
         .with_context(|| format!("fetch {}", spec.full_name()))?;
     let base = base_config.as_ref().map(|config| config.base.as_str());
-    let pulls = state
+    let mut pulls = state
         .github
         .open_pulls(spec.installation_id, &spec.owner, &spec.name, base)
         .await?;
+
+    // The list-pulls endpoint omits `maintainer_can_modify`. Re-read fork PRs
+    // individually so reconciliation sees the author's edit consent instead of
+    // treating it as false and dequeueing the PR.
+    for pull in &mut pulls {
+        if pull_is_fork(spec, pull) {
+            match state
+                .github
+                .pull(spec.installation_id, &spec.owner, &spec.name, pull.number)
+                .await
+            {
+                Ok(full) => *pull = full,
+                Err(err) => warn!(
+                    repo = %spec.full_name(),
+                    pr = pull.number,
+                    error = %error_chain(&err),
+                    "cannot read fork pull request details"
+                ),
+            }
+        }
+    }
 
     // A fork PR's commits are not on a branch in the base repository. Fetch
     // them from the base repository's `refs/pull/<n>/head`, which works
