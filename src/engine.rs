@@ -3090,6 +3090,7 @@ fn fork_dispatch_branch(number: u64, sha: &str) -> String {
 /// same-repository branch, or the fork URL for a fork branch. A fork push uses
 /// the installation token for the fork if the App is installed there; otherwise
 /// it falls back to the base installation token.
+#[allow(clippy::too_many_arguments)]
 async fn push_head_branch(
     state: &Arc<AppState>,
     spec: &RepoSpec,
