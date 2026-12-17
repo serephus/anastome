@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anastome::engine::{self, AppState};
 use anastome::git::Git;
@@ -11,6 +11,11 @@ use anastome::storage::Storage;
 use anyhow::{Context, Result};
 use clap::Parser;
 use tokio::sync::RwLock;
+
+/// GitHub allows redelivering failed webhooks for a few days; keep dedupe
+/// entries comfortably longer than that.
+const EVENT_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
+const EVENT_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Semi-linear merge queue for GitHub")]
@@ -51,6 +56,7 @@ async fn main() -> Result<()> {
     let github = Arc::new(Github::new(app_id, &private_key)?);
     let git = Arc::new(Git::new(&args.git_root)?);
     let storage = Arc::new(Storage::open(&args.database).context("open state database")?);
+    prune_events(&storage);
 
     let state = Arc::new(AppState {
         storage,
@@ -84,8 +90,13 @@ async fn main() -> Result<()> {
     let tick_state = state.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(45));
+        let mut last_prune = Instant::now();
         loop {
             interval.tick().await;
+            if last_prune.elapsed() >= EVENT_PRUNE_INTERVAL {
+                last_prune = Instant::now();
+                prune_events(&tick_state.storage);
+            }
             engine::maybe_discover_repos(&tick_state).await;
             tick_state.reconcile.request();
         }
@@ -110,6 +121,15 @@ async fn main() -> Result<()> {
     }
 
     server::serve(state, args.bind).await
+}
+
+fn prune_events(storage: &Storage) {
+    let cutoff = engine::now() - EVENT_RETENTION_SECONDS;
+    match storage.prune_events(cutoff) {
+        Ok(removed) if removed > 0 => tracing::info!(removed, "pruned old webhook deliveries"),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "cannot prune old webhook deliveries"),
+    }
 }
 
 fn env(name: &str) -> Result<String> {

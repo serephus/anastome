@@ -3,10 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition};
 use redb_derive::{Key, Value};
 
 const FORMAT_VERSION: u64 = 1;
+/// redb defaults to a 1 GiB page cache, which is far more than this database
+/// needs. Keep the steady-state footprint small on constrained hosts.
+const PAGE_CACHE_SIZE: usize = 16 * 1024 * 1024;
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const REPOS: TableDefinition<u64, RepoRecord> = TableDefinition::new("repos");
@@ -181,6 +184,8 @@ pub struct MirrorRecord {
 pub struct EventRecord {
     pub repo_id: u64,
     pub kind: String,
+    /// Legacy field kept for the on-disk record layout; new deliveries leave
+    /// it empty because dedupe only needs the delivery id and timestamp.
     pub payload: Vec<u8>,
     pub received_at: i64,
 }
@@ -241,7 +246,9 @@ impl Storage {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create database directory {}", parent.display()))?;
         }
-        let db = Database::create(path)
+        let db = Builder::new()
+            .set_cache_size(PAGE_CACHE_SIZE)
+            .create(path)
             .with_context(|| format!("open redb database {}", path.display()))?;
         let storage = Self { db: Arc::new(db) };
         storage.ensure_format()?;
@@ -467,6 +474,32 @@ impl Storage {
         };
         txn.commit()?;
         Ok(is_new)
+    }
+
+    /// Drop webhook dedupe entries received before `before` (Unix seconds).
+    pub fn prune_events(&self, before: i64) -> Result<usize> {
+        let txn = self.db.begin_write()?;
+        let mut removed = 0;
+        {
+            let mut events = txn.open_table(EVENTS)?;
+            let stale: Vec<String> = {
+                let mut stale = Vec::new();
+                for entry in events.iter()? {
+                    let (key, record) = entry?;
+                    if record.value().received_at < before {
+                        stale.push(key.value().to_owned());
+                    }
+                }
+                stale
+            };
+            for key in stale {
+                if events.remove(key.as_str())?.is_some() {
+                    removed += 1;
+                }
+            }
+        }
+        txn.commit()?;
+        Ok(removed)
     }
 
     pub fn enqueue(
@@ -1107,6 +1140,24 @@ mod tests {
         };
         assert!(storage.insert_event("d1", event.clone()).unwrap());
         assert!(!storage.insert_event("d1", event).unwrap());
+    }
+
+    #[test]
+    fn prune_events_drops_old_deliveries() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("db.redb")).unwrap();
+        let event = |received_at| EventRecord {
+            repo_id: 1,
+            kind: "pull_request".into(),
+            payload: Vec::new(),
+            received_at,
+        };
+        assert!(storage.insert_event("old", event(100)).unwrap());
+        assert!(storage.insert_event("new", event(200)).unwrap());
+
+        assert_eq!(storage.prune_events(150).unwrap(), 1);
+        assert!(storage.insert_event("old", event(300)).unwrap());
+        assert!(!storage.insert_event("new", event(400)).unwrap());
     }
 
     #[test]
