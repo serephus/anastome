@@ -89,7 +89,7 @@ async fn webhook(
     let record = EventRecord {
         repo_id,
         kind: kind.clone(),
-        payload: body.to_vec(),
+        payload: Vec::new(),
         received_at: engine::now(),
     };
     match state.storage.insert_event(&delivery, record) {
