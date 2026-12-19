@@ -269,7 +269,9 @@ the bot publishes one commit status per reported check on the tested head.
 Statuses use `target_url` for their Details link, so a click goes straight to
 the original job (a third-party check run opens the GitHub check page first).
 The status mirrors the name, state, and target URL of the real check. The gate
-check's own `details_url` points at the dispatched run.
+check's own `details_url` points at the dispatched run. Mirrors are refreshed
+again after the attempt ends, so a non-required check that finishes after the
+merge does not leave a stale `pending` status on the PR.
 
 ### 7.3 Wait
 
