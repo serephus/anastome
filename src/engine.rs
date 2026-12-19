@@ -1108,6 +1108,10 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
         }
     }
 
+    if let Some(config) = &base_config {
+        sync_terminal_mirrors(state, spec, config).await;
+    }
+
     // A user run can outlive its PR. Report it instead of leaving the watch and
     // the transient "dispatched CI" comment behind.
     let open: HashSet<u64> = pulls.iter().map(|pull| pull.number).collect();
@@ -1825,6 +1829,95 @@ async fn sync_mirrors(
                 error = %error_chain(&err),
                 "cannot remove mirror status record"
             );
+        }
+    }
+}
+
+/// Refresh mirror statuses for PRs whose attempt has ended.
+///
+/// Non-required checks can still be running when a PR merges (or fails), and
+/// the active reconcile no longer sees that PR. Without this, their mirrored
+/// commit statuses would remain pending forever after the real check finishes.
+async fn sync_terminal_mirrors(state: &Arc<AppState>, spec: &RepoSpec, config: &RepoConfig) {
+    let prs = match state.storage.list_prs(spec.repo_id) {
+        Ok(prs) => prs,
+        Err(err) => {
+            warn!(
+                repo = %spec.full_name(),
+                installation = spec.installation_id,
+                error = %error_chain(&err),
+                "cannot list PRs for terminal mirror sync"
+            );
+            return;
+        }
+    };
+    for (number, pr) in prs {
+        let Ok(pr_state) = pr.state() else {
+            continue;
+        };
+        if pr_state.is_active() {
+            continue;
+        }
+        let Some(sha) = pr.tested_sha.as_deref() else {
+            continue;
+        };
+        let mirrors = match state.storage.list_mirrors(spec.repo_id, number) {
+            Ok(mirrors) => mirrors,
+            Err(err) => {
+                warn!(
+                    repo = %spec.full_name(),
+                    pr = number,
+                    error = %error_chain(&err),
+                    "cannot list mirror statuses for terminal PR"
+                );
+                continue;
+            }
+        };
+        if !mirrors
+            .iter()
+            .any(|(_, record)| record.status != "completed")
+        {
+            continue;
+        }
+        let checks = match state
+            .github
+            .checks(spec.installation_id, &spec.owner, &spec.name, sha)
+            .await
+        {
+            Ok(checks) => checks,
+            Err(err) => {
+                warn!(
+                    repo = %spec.full_name(),
+                    installation = spec.installation_id,
+                    pr = number,
+                    sha,
+                    error = %error_chain(&err),
+                    "cannot read checks for terminal PR mirrors"
+                );
+                continue;
+            }
+        };
+        sync_mirrors(state, spec, number, &pr, &checks).await;
+
+        // Stop polling checks that never completed within the configured CI
+        // window. Their pending status stays visible, but no longer costs an
+        // API call on every tick.
+        if now() - pr.updated_at > config.ci.timeout.as_secs() as i64
+            && let Ok(remaining) = state.storage.list_mirrors(spec.repo_id, number)
+        {
+            for (name, record) in remaining {
+                if record.status != "completed"
+                    && let Err(err) = state.storage.remove_mirror(spec.repo_id, number, &name)
+                {
+                    warn!(
+                        repo = %spec.full_name(),
+                        pr = number,
+                        check = name,
+                        error = %error_chain(&err),
+                        "cannot remove timed-out mirror status record"
+                    );
+                }
+            }
         }
     }
 }
