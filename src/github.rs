@@ -700,7 +700,7 @@ impl Github {
     }
 
     /// Delete a branch (`refs/heads/<branch>`). Missing branches are already in
-    /// the desired state.
+    /// the desired state: GitHub reports a missing ref as 404 or 422.
     pub async fn delete_branch(
         &self,
         installation_id: u64,
@@ -712,7 +712,7 @@ impl Github {
         let url = format!("https://api.github.com/repos/{owner}/{repo}/git/refs/heads/{branch}");
         let response = client._delete(url, None::<&()>).await?;
         let status = response.status();
-        if status.as_u16() == 404 || status.is_success() {
+        if matches!(status.as_u16(), 404 | 422) || status.is_success() {
             return Ok(());
         }
         bail!("delete branch {branch} in {owner}/{repo} failed ({status})");

@@ -1097,7 +1097,9 @@ async fn reconcile_repo(state: &Arc<AppState>, spec: &RepoSpec) -> Result<()> {
                 continue;
             }
         };
-        if let Err(err) = reconcile_pull(state, spec, &config, &mirror, &base_oid, pull).await {
+        if let Err(err) =
+            reconcile_pull(state, spec, &config, &mirror, &base_oid, &token, pull).await
+        {
             warn!(
                 repo = %spec.full_name(),
                 installation = spec.installation_id,
@@ -1178,9 +1180,10 @@ async fn reconcile_pull(
     config: &RepoConfig,
     mirror: &std::path::Path,
     base_oid: &str,
+    token: &str,
     pull: &PullRequest,
 ) -> Result<()> {
-    let result = reconcile_pull_state(state, spec, config, mirror, base_oid, pull).await;
+    let result = reconcile_pull_state(state, spec, config, mirror, base_oid, token, pull).await;
     // Labels are derived from the *persisted* state, so a partial failure above
     // still converges on the next tick. Sync after the state changes, using the
     // label list we already fetched with the PR.
@@ -1199,6 +1202,7 @@ async fn reconcile_pull_state(
     config: &RepoConfig,
     mirror: &std::path::Path,
     base_oid: &str,
+    token: &str,
     pull: &PullRequest,
 ) -> Result<()> {
     let now = now();
@@ -1234,6 +1238,17 @@ async fn reconcile_pull_state(
     let patch = if let Some(patch) = cached {
         patch
     } else if managed_head && pull.state == "open" {
+        // A push can land between the mirror fetch and listing open pulls.
+        // Fetch the new head before computing its patch-id so the first
+        // reconcile after a push does not fail on an unknown commit.
+        if let Err(err) = ensure_head_commit(state, spec, mirror, token, pull).await {
+            warn!(
+                repo = %spec.full_name(),
+                pr = pull.number,
+                error = %error_chain(&err),
+                "cannot fetch missing pull request head"
+            );
+        }
         match state.git.patch_id(mirror, base_oid, &pull.head.sha).await {
             Ok(patch) => patch,
             Err(err) => {
@@ -1411,7 +1426,8 @@ async fn reconcile_pull_state(
 
     let auto = config.is_auto_author(&pull.user.login);
     let has_room = queue_depth(state, spec, &config.base)? < config.limits.max_queue;
-    if patch_changed && auto && (record.state()? == State::Queued || has_room) {
+    let state_now = record.state()?;
+    if patch_changed && auto && auto_enqueue_on_patch_change(state_now, has_room) {
         state
             .storage
             .enqueue(spec.repo_id, pull.number, None, &patch, now)?;
@@ -1971,6 +1987,13 @@ fn queue_depth(state: &AppState, spec: &RepoSpec, base: &str) -> Result<usize> {
         .count())
 }
 
+/// Whether a changed patch should auto-enqueue a PR in this state. An active
+/// attempt is already in the queue; in particular, an in-place bot rebase can
+/// change the patch-id of an active PR and must not enqueue it a second time.
+fn auto_enqueue_on_patch_change(state: State, has_room: bool) -> bool {
+    !state.is_active() && (state == State::Queued || has_room)
+}
+
 fn void_enqueue(state: &AppState, spec: &RepoSpec, number: u64, now: i64) -> Result<()> {
     let mut pr = state
         .storage
@@ -2260,10 +2283,8 @@ async fn advance(
     let is_fork = head_repo
         .as_deref()
         .is_some_and(|repo| !repo.eq_ignore_ascii_case(&spec.full_name()));
-    if is_fork && !state.git.has_commit(mirror, &head).await? {
-        state
-            .git
-            .fetch_pull_head(mirror, &token, number)
+    if !state.git.has_commit(mirror, &head).await? {
+        fetch_head(state, spec, mirror, &token, is_fork, number)
             .await
             .with_context(|| format!("fetch head for PR #{number}"))?;
     }
@@ -2570,35 +2591,41 @@ async fn step(
                     )?;
                     mark_merged(state, spec, config, number).await;
                     // The merge commit is only on the remote until we fetch.
+                    // Without the commit the audit can only report a bad
+                    // object, which is a fetch failure, not an I5 violation.
+                    let mut audited_ok = false;
                     if let Err(err) = state.git.fetch(&mirror, &token).await {
                         warn!(
                             repo = %spec.full_name(),
                             installation = spec.installation_id,
                             pr = number,
                             error = %error_chain(&err),
-                            "post-merge fetch failed"
+                            "post-merge fetch failed; skipping I5 audit"
                         );
-                    }
-                    let audit = state.git.audit_merge(&mirror, &sha, &base_oid).await;
-                    if let Err(err) = &audit {
-                        error!(
-                            repo = %spec.full_name(),
-                            pr = number,
-                            merge = %sha,
-                            error = %error_chain(err),
-                            "I5 audit failed"
-                        );
-                        comment_best_effort(
-                            state,
-                            spec,
-                            number,
-                            &format!(
-                                "anastome: **audit failed** for merge {sha}: {}. \
-                                 The semi-linear invariant may have been violated.",
-                                error_chain(err)
-                            ),
-                        )
-                        .await;
+                    } else {
+                        match state.git.audit_merge(&mirror, &sha, &base_oid).await {
+                            Ok(_) => audited_ok = true,
+                            Err(err) => {
+                                error!(
+                                    repo = %spec.full_name(),
+                                    pr = number,
+                                    merge = %sha,
+                                    error = %error_chain(&err),
+                                    "I5 audit failed"
+                                );
+                                comment_best_effort(
+                                    state,
+                                    spec,
+                                    number,
+                                    &format!(
+                                        "anastome: **audit failed** for merge {sha}: {}. \
+                                         The semi-linear invariant may have been violated.",
+                                        error_chain(&err)
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
                     }
 
                     let checks = match state
@@ -2624,7 +2651,7 @@ async fn step(
                         body.push_str("\n\n");
                         body.push_str(&summary);
                     }
-                    if audit.is_ok() {
+                    if audited_ok {
                         body.push_str("\n\nAudit: semi-linear shape verified.");
                     }
                     clear_status(state, spec, number).await;
@@ -3159,6 +3186,46 @@ fn is_fork_head(state: &AppState, spec: &RepoSpec, number: u64) -> bool {
         .is_some_and(|repo| !repo.eq_ignore_ascii_case(&spec.full_name()))
 }
 
+async fn fetch_head(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    mirror: &std::path::Path,
+    token: &str,
+    is_fork: bool,
+    number: u64,
+) -> Result<()> {
+    if is_fork {
+        state.git.fetch_pull_head(mirror, token, number).await
+    } else {
+        state
+            .git
+            .fetch(mirror, token)
+            .await
+            .with_context(|| format!("fetch {}", spec.full_name()))
+    }
+}
+
+async fn ensure_head_commit(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    mirror: &std::path::Path,
+    token: &str,
+    pull: &PullRequest,
+) -> Result<()> {
+    if state.git.has_commit(mirror, &pull.head.sha).await? {
+        return Ok(());
+    }
+    fetch_head(
+        state,
+        spec,
+        mirror,
+        token,
+        pull_is_fork(spec, pull),
+        pull.number,
+    )
+    .await
+}
+
 async fn ensure_fork_head_fetched(
     state: &Arc<AppState>,
     spec: &RepoSpec,
@@ -3169,10 +3236,7 @@ async fn ensure_fork_head_fetched(
     if !pull_is_fork(spec, pull) {
         return Ok(());
     }
-    if state.git.has_commit(mirror, &pull.head.sha).await? {
-        return Ok(());
-    }
-    state.git.fetch_pull_head(mirror, token, pull.number).await
+    ensure_head_commit(state, spec, mirror, token, pull).await
 }
 
 fn fork_dispatch_branch(number: u64, sha: &str) -> String {
@@ -3491,6 +3555,16 @@ async fn run_command(
                         "anastome: mark the PR ready for review first.",
                     )
                     .await?;
+                return Ok(());
+            }
+            if state.storage.active(spec.repo_id, &config.base)? == Some(number) {
+                post_status(
+                    &state,
+                    spec,
+                    number,
+                    "anastome: this PR is already being processed.",
+                )
+                .await?;
                 return Ok(());
             }
             let token = state.github.token(spec.installation_id).await?;
@@ -4272,6 +4346,22 @@ mod tests {
         request.request();
         assert!(request.take());
         assert!(!request.take());
+    }
+
+    #[test]
+    fn active_pr_is_not_re_enqueued_on_a_changed_patch() {
+        for state in [
+            State::Rebasing,
+            State::Dispatching,
+            State::Testing,
+            State::Merging,
+        ] {
+            assert!(!auto_enqueue_on_patch_change(state, true));
+        }
+        assert!(auto_enqueue_on_patch_change(State::Queued, false));
+        assert!(auto_enqueue_on_patch_change(State::Candidate, true));
+        assert!(!auto_enqueue_on_patch_change(State::Candidate, false));
+        assert!(auto_enqueue_on_patch_change(State::Failed, true));
     }
 
     fn check(name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
