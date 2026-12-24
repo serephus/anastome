@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,6 +11,9 @@ use tracing::warn;
 
 use crate::config::CommitterConfig;
 use crate::github::redact_secrets;
+
+/// Backoff delays between attempts for transient git transport failures.
+const GIT_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 pub struct Git {
     root: PathBuf,
@@ -70,16 +74,19 @@ impl Git {
     }
 
     pub async fn fetch(&self, mirror: &Path, token: &str) -> Result<()> {
-        self.remote(mirror, token)
-            .args([
-                "fetch",
-                "--prune",
-                "origin",
-                "+refs/heads/*:refs/remotes/origin/*",
-            ])
-            .status()
-            .await
-            .context("fetch origin")
+        self.retry_remote(|| async {
+            self.remote(mirror, token)
+                .args([
+                    "fetch",
+                    "--prune",
+                    "origin",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ])
+                .status()
+                .await
+        })
+        .await
+        .context("fetch origin")
     }
 
     /// Fetch the head of one pull request from the base repository's
@@ -87,11 +94,17 @@ impl Git {
     /// commit is exposed there even when the App has no access to the fork.
     pub async fn fetch_pull_head(&self, mirror: &Path, token: &str, number: u64) -> Result<()> {
         let refspec = format!("+refs/pull/{number}/head:refs/remotes/origin/pull/{number}/head");
-        self.remote(mirror, token)
-            .args(["fetch", "--no-tags", "origin", &refspec])
-            .status()
-            .await
-            .with_context(|| format!("fetch pull request #{number} head"))
+        self.retry_remote(|| {
+            let refspec = refspec.as_str();
+            async move {
+                self.remote(mirror, token)
+                    .args(["fetch", "--no-tags", "origin", refspec])
+                    .status()
+                    .await
+            }
+        })
+        .await
+        .with_context(|| format!("fetch pull request #{number} head"))
     }
 
     pub async fn has_commit(&self, mirror: &Path, sha: &str) -> Result<bool> {
@@ -223,16 +236,20 @@ impl Git {
         if new_sha == expected {
             return Ok(());
         }
-        self.remote(mirror, token)
-            .args([
-                "push",
-                &format!("--force-with-lease=refs/heads/{branch}:{expected}"),
-                remote,
-                &format!("{new_sha}:refs/heads/{branch}"),
-            ])
-            .status()
-            .await
-            .with_context(|| format!("push {new_sha} to {remote} {branch}"))
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{expected}");
+        let refspec = format!("{new_sha}:refs/heads/{branch}");
+        self.retry_remote(|| {
+            let lease = lease.as_str();
+            let refspec = refspec.as_str();
+            async move {
+                self.remote(mirror, token)
+                    .args(["push", lease, remote, refspec])
+                    .status()
+                    .await
+            }
+        })
+        .await
+        .with_context(|| format!("push {new_sha} to {remote} {branch}"))
     }
 
     /// Create or move an internal branch in the base repository to `sha`.
@@ -243,11 +260,18 @@ impl Git {
         branch: &str,
         sha: &str,
     ) -> Result<()> {
-        self.remote(mirror, token)
-            .args(["push", "origin", &format!("+{sha}:refs/heads/{branch}")])
-            .status()
-            .await
-            .with_context(|| format!("create dispatch branch {branch} at {sha}"))
+        let refspec = format!("+{sha}:refs/heads/{branch}");
+        self.retry_remote(|| {
+            let refspec = refspec.as_str();
+            async move {
+                self.remote(mirror, token)
+                    .args(["push", "origin", refspec])
+                    .status()
+                    .await
+            }
+        })
+        .await
+        .with_context(|| format!("create dispatch branch {branch} at {sha}"))
     }
 
     /// Stable identity of the diff introduced by the PR.
@@ -371,6 +395,31 @@ impl Git {
             first_parent: first.to_owned(),
             second_parent: second.to_owned(),
         })
+    }
+
+    async fn retry_remote<F, Fut>(&self, mut op: F) -> Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let mut retries = 0;
+        loop {
+            match op().await {
+                Ok(()) => return Ok(()),
+                Err(err) if retries < GIT_RETRY_DELAYS.len() && is_transient_git_error(&err) => {
+                    let delay = GIT_RETRY_DELAYS[retries];
+                    retries += 1;
+                    warn!(
+                        attempt = retries,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %redact_secrets(&format!("{err:#}")),
+                        "transient git network failure; retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn local(&self, cwd: &Path) -> GitCmd {
@@ -498,6 +547,28 @@ async fn run(mut cmd: Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Whether a git failure is a transient transport/GitHub error worth retrying.
+/// Authentication, missing refs, rejected pushes, and local errors are not.
+fn is_transient_git_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}").to_ascii_lowercase();
+    [
+        "tls connect error",
+        "unexpected eof while reading",
+        "ssl routines",
+        "connection reset by peer",
+        "recv failure",
+        "remote end hung up unexpectedly",
+        "early eof",
+        "rpc failed; http 5",
+        "returned error: 500",
+        "returned error: 502",
+        "returned error: 503",
+        "returned error: 504",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 /// Pass the installation token as an environment-only git config entry.
 ///
 /// `git -c http.extraheader=...` would put the credential in the process
@@ -552,6 +623,32 @@ mod tests {
         git(dir, &["add", file]);
         git(dir, &["commit", "-q", "-m", message]);
         git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn classifies_transient_git_network_errors() {
+        let tls = anyhow::anyhow!(
+            "git failed (exit status: 128): fatal: unable to access \
+             'https://github.com/owner/repo.git/': TLS connect error: \
+             error:0A000126:SSL routines::unexpected eof while reading"
+        );
+        assert!(is_transient_git_error(&tls));
+
+        let unavailable = anyhow::anyhow!(
+            "git failed (exit status: 128): fatal: unable to access \
+             'https://github.com/owner/repo.git/': The requested URL returned error: 503"
+        );
+        assert!(is_transient_git_error(&unavailable));
+
+        assert!(!is_transient_git_error(&anyhow::anyhow!(
+            "fatal: Authentication failed for 'https://github.com/owner/repo.git/'"
+        )));
+        assert!(!is_transient_git_error(&anyhow::anyhow!(
+            "git failed (exit status: 128): fatal: Not a valid commit name abc"
+        )));
+        assert!(!is_transient_git_error(&anyhow::anyhow!(
+            "error: src refspec origin does not match any"
+        )));
     }
 
     #[test]
