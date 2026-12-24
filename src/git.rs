@@ -393,12 +393,15 @@ impl Git {
     }
 
     async fn remove_worktree(&self, mirror: &Path, worktree: &Path) -> Result<()> {
-        if let Ok(output) = self
-            .local(mirror)
-            .args(["worktree", "remove", "--force"])
-            .arg(worktree)
-            .out()
-            .await
+        // A failed `git worktree add` creates the temporary directory first
+        // but no linked worktree; do not warn that it is not a worktree.
+        if worktree.join(".git").exists()
+            && let Ok(output) = self
+                .local(mirror)
+                .args(["worktree", "remove", "--force"])
+                .arg(worktree)
+                .out()
+                .await
             && !output.status.success()
         {
             warn!(
