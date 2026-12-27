@@ -236,8 +236,14 @@ whose `paths` filter matches:
 
 ```
 POST /repos/{o}/{r}/actions/workflows/{workflow}/dispatches
-{ "ref": "<head_ref>" }
+{ "ref": "<head_ref>", "inputs": { "<name>": "<value>" } }
 ```
+
+`inputs` is optional. The bot reads the workflow at the tested commit and sends
+only the built-in inputs it declares (`title`, `commit_message`,
+`commit_subject`, `number`, `head_ref`, `head_sha`, `author`); GitHub rejects
+undeclared inputs. Workflows can use `title` in a top-level `run-name:` to name
+each run after the PR; GitHub has no dispatch API field for run names.
 
 `paths` is a first-match-wins list: a `!` rule excludes, every other rule
 includes, and a path that matches no rule is included. An empty or omitted list

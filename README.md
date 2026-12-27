@@ -58,6 +58,10 @@ Enabling anastome on a repository. The bot must already be running and installed
      workflow_dispatch:
    ```
 
+   Optionally declare built-in `workflow_dispatch` inputs such as `title` or
+   `commit_message` in the workflow; anastome sends them automatically; see
+   [docs/SETUP.md](docs/SETUP.md).
+
 4. **Require the gate.** In the default-branch ruleset, require the `anastome`
    check with *Require branches to be up to date before merging*, pinned to the
    App:

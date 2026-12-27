@@ -29,6 +29,17 @@ name: Development
 
 on:
   workflow_dispatch:
+    # Optional built-in inputs that anastome sends automatically when a
+    # workflow declares them: title, commit_message, commit_subject, number,
+    # head_ref, head_sha, author.
+    # https://docs.github.com/actions/using-workflows/workflow-syntax-for-github-actions#onworkflow_dispatchinputs
+    inputs:
+      title:
+        description: Pull request title
+        type: string
+
+# Name each Actions run after the PR title, falling back for manual dispatches.
+run-name: "${{ inputs.title || 'Development' }}"
 
 env:
   CARGO_TERM_COLOR: always

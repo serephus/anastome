@@ -116,6 +116,25 @@ impl Git {
         Ok(output.status.success())
     }
 
+    /// Full commit message (subject and body), trimmed of surrounding
+    /// whitespace.
+    pub async fn commit_message(&self, mirror: &Path, sha: &str) -> Result<String> {
+        self.local(mirror)
+            .args(["log", "-1", "--format=%B", sha])
+            .str()
+            .await
+            .with_context(|| format!("read commit message of {sha}"))
+    }
+
+    /// Contents of a file at a commit, e.g. a workflow from the tested head.
+    pub async fn file_at(&self, mirror: &Path, sha: &str, path: &str) -> Result<String> {
+        self.local(mirror)
+            .args(["show", &format!("{sha}:{path}")])
+            .str()
+            .await
+            .with_context(|| format!("read {path} at {sha}"))
+    }
+
     pub async fn remote_tip(&self, mirror: &Path, base: &str) -> Result<String> {
         self.local(mirror)
             .args(["rev-parse", &format!("refs/remotes/origin/{base}")])
