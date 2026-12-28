@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -144,6 +144,69 @@ pub struct WorkflowConfig {
     /// Check contexts this workflow must produce when it is dispatched.
     #[serde(default)]
     pub required_checks: Vec<String>,
+}
+
+/// PR metadata available as built-in `workflow_dispatch` inputs when the
+/// workflow declares them.
+#[derive(Debug, Clone, Default)]
+pub struct DispatchContext {
+    pub title: String,
+    pub commit_message: String,
+    pub number: u64,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub author: String,
+}
+
+impl DispatchContext {
+    pub fn value(&self, name: &str) -> Option<String> {
+        Some(match name {
+            "title" => self.title.clone(),
+            "commit_message" => self.commit_message.clone(),
+            "commit_subject" => self
+                .commit_message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_owned(),
+            "number" => self.number.to_string(),
+            "head_ref" => self.head_ref.clone(),
+            "head_sha" => self.head_sha.clone(),
+            "author" => self.author.clone(),
+            _ => return None,
+        })
+    }
+
+    /// Map declared workflow input names to their values. Inputs not in the
+    /// built-in set are left to their workflow defaults.
+    pub fn inputs_for<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, String> {
+        names
+            .into_iter()
+            .filter_map(|name| self.value(name).map(|value| (name.to_owned(), value)))
+            .collect()
+    }
+}
+
+/// Which expensive values the declared inputs need; lets callers skip the PR
+/// lookup and git call when no input references them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DispatchNeeds {
+    pub title: bool,
+    pub commit: bool,
+}
+
+impl DispatchNeeds {
+    pub fn scan_input_name(&mut self, name: &str) {
+        match name {
+            "title" => self.title = true,
+            "commit_message" | "commit_subject" => self.commit = true,
+            _ => {}
+        }
+    }
 }
 
 impl CiConfig {
@@ -568,6 +631,42 @@ ci:
         );
         assert_eq!(cfg.ci.required_checks_for(&[]), vec!["always"]);
         assert_eq!(cfg.ci.all_required_checks(), vec!["always", "code", "docs"]);
+    }
+
+    #[test]
+    fn builtin_inputs_map_declared_names_to_pr_context() {
+        let ctx = DispatchContext {
+            title: "Add inputs".into(),
+            commit_message: "Add inputs\n\nLonger body".into(),
+            number: 42,
+            head_ref: "feature".into(),
+            head_sha: "abc123".into(),
+            author: "alice".into(),
+        };
+        assert_eq!(
+            ctx.inputs_for([
+                "title",
+                "commit_message",
+                "commit_subject",
+                "number",
+                "head_ref",
+                "head_sha",
+                "author",
+                "unknown",
+            ]),
+            BTreeMap::from([
+                ("author".to_owned(), "alice".to_owned()),
+                (
+                    "commit_message".to_owned(),
+                    "Add inputs\n\nLonger body".to_owned()
+                ),
+                ("commit_subject".to_owned(), "Add inputs".to_owned()),
+                ("head_ref".to_owned(), "feature".to_owned()),
+                ("head_sha".to_owned(), "abc123".to_owned()),
+                ("number".to_owned(), "42".to_owned()),
+                ("title".to_owned(), "Add inputs".to_owned()),
+            ])
+        );
     }
 
     #[test]

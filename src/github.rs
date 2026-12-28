@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,8 @@ pub struct BranchRef {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PullRequest {
     pub number: u64,
+    #[serde(default)]
+    pub title: String,
     pub user: User,
     pub base: BranchRef,
     pub head: BranchRef,
@@ -424,9 +426,10 @@ impl Github {
         repo: &str,
         workflow: &str,
         reference: &str,
+        inputs: &BTreeMap<String, String>,
     ) -> Result<Option<u64>> {
         let client = self.client(installation_id).await?;
-        let body = serde_json::json!({ "ref": reference });
+        let body = dispatch_body(reference, inputs);
         let response: std::result::Result<WorkflowDispatch, octocrab::Error> = client
             .post(
                 format!("/repos/{owner}/{repo}/actions/workflows/{workflow}/dispatches"),
@@ -798,6 +801,29 @@ impl Github {
     }
 }
 
+fn dispatch_body(reference: &str, inputs: &BTreeMap<String, String>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "ref": reference });
+    if !inputs.is_empty() {
+        body["inputs"] = serde_json::json!(inputs);
+    }
+    body
+}
+
+/// Inputs declared under `on.workflow_dispatch.inputs`. GitHub rejects a
+/// dispatch that sends any input the workflow does not declare.
+pub fn declared_dispatch_inputs(yaml: &str) -> Result<Vec<String>> {
+    let value: serde_json::Value = serde_norway::from_str(yaml).context("parse workflow YAML")?;
+    let on = value.get("on").or_else(|| value.get("true"));
+    let Some(inputs) = on
+        .and_then(|on| on.get("workflow_dispatch"))
+        .and_then(|dispatch| dispatch.get("inputs"))
+        .and_then(|inputs| inputs.as_object())
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(inputs.keys().cloned().collect())
+}
+
 pub fn verify_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
     let Some(hex_signature) = header.strip_prefix("sha256=") else {
         return false;
@@ -972,6 +998,50 @@ mod tests {
         assert!(!verify_signature(secret, b"{}", &header));
         assert!(!verify_signature(secret, body, "sha256=00"));
         assert!(!verify_signature(secret, body, "nope"));
+    }
+
+    #[test]
+    fn dispatch_body_includes_inputs_only_when_present() {
+        let empty = BTreeMap::new();
+        assert_eq!(
+            dispatch_body("feature", &empty),
+            serde_json::json!({ "ref": "feature" })
+        );
+        let inputs = BTreeMap::from([("title".to_owned(), "Add thing".to_owned())]);
+        assert_eq!(
+            dispatch_body("feature", &inputs),
+            serde_json::json!({ "ref": "feature", "inputs": { "title": "Add thing" } })
+        );
+    }
+
+    #[test]
+    fn parses_declared_workflow_dispatch_inputs() {
+        let yaml = r#"
+name: CI
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        type: string
+      commit_message:
+        type: string
+jobs: {}
+"#;
+        let mut names = declared_dispatch_inputs(yaml).unwrap();
+        names.sort();
+        assert_eq!(names, vec!["commit_message", "title"]);
+
+        assert!(
+            declared_dispatch_inputs("on:\n  workflow_dispatch:\njobs: {}\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            declared_dispatch_inputs("on: push\njobs: {}\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(declared_dispatch_inputs("on: [\n").is_err());
     }
 
     #[test]

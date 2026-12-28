@@ -154,6 +154,28 @@ Keep the job names identical to the workflow's `required_checks`. See
 `examples/workflow.example.yml`. GitHub does not evaluate `paths` for
 `workflow_dispatch`, so put path filters in `.github/anastome.yml`.
 
+GitHub has no API to set an Actions run's display name at dispatch time; it
+must come from a top-level `run-name:` in the workflow. To name runs after the
+PR title, declare the built-in `title` input and use `run-name:`. Anastome
+detects declared inputs at the tested commit and sends their values
+automatically, with no `.github/anastome.yml` config:
+
+```yaml
+# .github/workflows/dev.yml
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        type: string
+
+run-name: "${{ inputs.title || 'Development' }}"
+```
+
+Built-in inputs are `title`, `commit_message`, `commit_subject`, `number`,
+`head_ref`, `head_sha`, and `author`. Only inputs declared by the workflow are
+sent, so GitHub will not reject the dispatch. Manual dispatches without a
+`title` keep the fallback from `run-name`.
+
 ## 3. NixOS
 
 The flake exports `nixosModules.default`:

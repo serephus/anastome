@@ -9,7 +9,10 @@ use tokio::sync::{Mutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 
 use crate::commands::{self, Command, Parsed};
-use crate::config::{CONFIG_PATH, InvalidConfig, RepoConfig, Role, invalid_config};
+use crate::config::{
+    CONFIG_PATH, DispatchContext, DispatchNeeds, InvalidConfig, RepoConfig, Role, WorkflowConfig,
+    invalid_config,
+};
 use crate::git::{Git, RebaseOutcome};
 use crate::github::{
     CheckRun, CheckRunSpec, CheckRunUpdate, Github, MergeOutcome, PullRequest, decode_content,
@@ -1446,6 +1449,93 @@ async fn reconcile_pull_state(
     Ok(())
 }
 
+/// Read each workflow at `sha` and return its declared `workflow_dispatch`
+/// inputs. Undeclared inputs would make GitHub reject the whole dispatch.
+async fn inspect_workflow_inputs(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    mirror: &std::path::Path,
+    sha: &str,
+    workflows: &[&WorkflowConfig],
+) -> (Vec<Vec<String>>, DispatchNeeds) {
+    let mut declared = Vec::new();
+    let mut needs = DispatchNeeds::default();
+    for workflow in workflows {
+        let path = format!(".github/workflows/{}", workflow.file);
+        let names: Vec<String> = match state.git.file_at(mirror, sha, &path).await {
+            Ok(yaml) => match crate::github::declared_dispatch_inputs(&yaml) {
+                Ok(names) => names,
+                Err(err) => {
+                    warn!(
+                        repo = %spec.full_name(),
+                        workflow = %workflow.file,
+                        error = %error_chain(&err),
+                        "cannot parse workflow dispatch inputs; dispatching without built-in inputs"
+                    );
+                    Vec::new()
+                }
+            },
+            Err(err) => {
+                warn!(
+                    repo = %spec.full_name(),
+                    workflow = %workflow.file,
+                    error = %error_chain(&err),
+                    "cannot read workflow file for dispatch inputs"
+                );
+                Vec::new()
+            }
+        };
+        for name in &names {
+            needs.scan_input_name(name);
+        }
+        declared.push(names);
+    }
+    (declared, needs)
+}
+
+/// Build the template context for one attempt. Only fetches the PR title or
+/// reads git when a configured template actually references those values.
+#[allow(clippy::too_many_arguments)]
+async fn build_dispatch_context(
+    state: &Arc<AppState>,
+    spec: &RepoSpec,
+    mirror: &std::path::Path,
+    number: u64,
+    author: &str,
+    head_ref: &str,
+    head_sha: &str,
+    title: Option<&str>,
+    needs: DispatchNeeds,
+) -> Result<DispatchContext> {
+    let title = if needs.title {
+        match title {
+            Some(title) => title.to_owned(),
+            None => {
+                state
+                    .github
+                    .pull(spec.installation_id, &spec.owner, &spec.name, number)
+                    .await?
+                    .title
+            }
+        }
+    } else {
+        String::new()
+    };
+    let commit_message = if needs.commit {
+        state.git.commit_message(mirror, head_sha).await?
+    } else {
+        String::new()
+    };
+    Ok(DispatchContext {
+        title,
+        commit_message,
+        number,
+        head_ref: head_ref.to_owned(),
+        head_sha: head_sha.to_owned(),
+        author: author.to_owned(),
+    })
+}
+
 /// Report the result of a user-triggered `@anastome run` once all required
 /// checks on the dispatched SHA are completed (or the CI timeout passes).
 async fn report_user_run(
@@ -2385,6 +2475,20 @@ async fn step(
             }
             let changed = state.git.changed_paths(mirror, &base_oid, &tested).await?;
             let workflows = config.ci.workflows_for(&changed);
+            let (declared_inputs, input_needs) =
+                inspect_workflow_inputs(state, spec, mirror, &tested, &workflows).await;
+            let ctx = build_dispatch_context(
+                state,
+                spec,
+                mirror,
+                number,
+                &pr.author,
+                &pr.head_ref,
+                &tested,
+                None,
+                input_needs,
+            )
+            .await?;
             let is_fork = is_fork_head(state, spec, number);
             let dispatch_ref = if is_fork {
                 // workflow_dispatch only accepts a ref in the base repository.
@@ -2414,7 +2518,8 @@ async fn step(
                 pr.head_ref.clone()
             };
             let mut run_id = None;
-            for workflow in &workflows {
+            for (workflow, declared) in workflows.iter().zip(&declared_inputs) {
+                let inputs = ctx.inputs_for(declared.iter().map(String::as_str));
                 match state
                     .github
                     .dispatch(
@@ -2423,6 +2528,7 @@ async fn step(
                         &spec.name,
                         &workflow.file,
                         &dispatch_ref,
+                        &inputs,
                     )
                     .await
                 {
@@ -3728,7 +3834,24 @@ async fn run_command(
             } else {
                 pull.head.r#ref.clone().unwrap_or_default()
             };
-            for workflow in &config.ci.workflows {
+            let workflows: Vec<&WorkflowConfig> = config.ci.workflows.iter().collect();
+            let (declared_inputs, input_needs) =
+                inspect_workflow_inputs(&state, spec, &mirror, &head, &workflows).await;
+            let head_ref = pull.head.r#ref.clone().unwrap_or_default();
+            let ctx = build_dispatch_context(
+                &state,
+                spec,
+                &mirror,
+                number,
+                &pull.user.login,
+                &head_ref,
+                &head,
+                Some(&pull.title),
+                input_needs,
+            )
+            .await?;
+            for (workflow, declared) in config.ci.workflows.iter().zip(&declared_inputs) {
+                let inputs = ctx.inputs_for(declared.iter().map(String::as_str));
                 match state
                     .github
                     .dispatch(
@@ -3737,6 +3860,7 @@ async fn run_command(
                         &spec.name,
                         &workflow.file,
                         &reference,
+                        &inputs,
                     )
                     .await
                 {
@@ -4535,6 +4659,7 @@ mod tests {
         });
         PullRequest {
             number: 7,
+            title: "Test PR".into(),
             user: User {
                 login: "alice".into(),
                 id: 2,
